@@ -1,0 +1,2236 @@
+--[[
+* EventTracker - Ashita v4 addon
+*
+* Tracks groups for events (for example Waking The Beast).
+*   - Main window: add and remove events, Discord webhook setting.
+*   - Click an event to open its view in the same window, with two tabs:
+*       Players : search/add/remove players, split them into 1-3 parties (alliance),
+*                 invite one, invite selected, invite all, random pick N players.
+*       Points  : give or take points from selected players or everyone,
+*                 with a -/+ amount box you can also click and type into.
+*   - Upload an event's player and points list to Discord through a webhook.
+*
+* Commands:
+*   /et                 Toggle the window.
+*   /et show | hide     Show or hide the window.
+*   /et delay <sec>     Set the delay between queued invites (default 2).
+*   /et upload          Upload the open event to Discord.
+*   /et help            Show the command list.
+--]]
+
+addon.name    = 'eventtracker';
+addon.author  = 'Jonathan';
+addon.version = '1.1';
+addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
+addon.link    = '';
+
+require('common');
+local chat     = require('chat');
+local imgui    = require('imgui');
+local settings = require('settings');
+
+----------------------------------------------------------------------------------------------------
+-- Saved data
+----------------------------------------------------------------------------------------------------
+local default_settings = T{
+    invite_delay = 2.0,
+    webhook      = '',
+    events       = T{ },
+    -- Delivery box pickups, shared by all events: dbox.senders[sender][lower item name] = { name = 'Item', count = n }
+    dbox         = T{ senders = T{ } },
+    -- Blacklisted players, shared by all events: [lower name] = { name = 'Name', reason = '', added = 'YYYY-MM-DD' }
+    blacklist    = T{ },
+    -- events = { { name = 'Waking The Beast', parties = 1,
+    --              players = { { name = 'Foo', points = 0, party = 1, leader = false }, ... } }, ... }
+};
+
+local data = settings.load(default_settings);
+
+----------------------------------------------------------------------------------------------------
+-- Runtime state (not saved)
+----------------------------------------------------------------------------------------------------
+local ui = {
+    is_open     = { false },   -- starts hidden; /et shows it
+    new_event   = { '' },
+    webhook     = { data.webhook or '' },
+    current     = nil,      -- index of the open event, nil = event list
+    confirm     = { },      -- confirm-to-remove timers keyed by a string id
+    status      = '',
+    status_time = 0,
+};
+
+-- Per event runtime state, keyed by the event table itself.
+local event_state = setmetatable({ }, { __mode = 'k' });
+
+local invite = {
+    queue = { },   -- { cmd = '/pcmd add Name', name = 'Name' }
+    next  = 0,
+};
+
+-- Screen-read capture of the game's /sea Search Results (see seacapture.ps1).
+local capture = {
+    running   = false,
+    started   = 0,
+    hidden    = false,   -- our window is hidden while the screenshot is taken
+    last_poll = 0,
+    entries   = { },     -- { name = { 'Text' }, check = { bool } }
+};
+
+local MAX_NAME_LEN  = 15;
+local MAX_EVENT_LEN = 64;
+local MAX_AMOUNT    = 99999;
+local PARTY_SIZE    = 6;
+
+local COLOR_GREEN = { 0.40, 1.00, 0.40, 1.0 };
+local COLOR_GREY  = { 0.65, 0.65, 0.65, 1.0 };
+local COLOR_GOLD  = { 1.00, 0.85, 0.30, 1.0 };
+local COLOR_RED   = { 1.00, 0.45, 0.45, 1.0 };
+local COLOR_BLUE  = { 0.55, 0.75, 1.00, 1.0 };
+
+math.randomseed(os.time());
+
+----------------------------------------------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------------------------------------------
+local function msg(text)
+    print(chat.header(addon.name):append(chat.message(text)));
+end
+
+local function set_status(text)
+    ui.status = text;
+    ui.status_time = os.clock();
+end
+
+local function save()
+    settings.save();
+end
+
+local function trim(s)
+    return (tostring(s or ''):gsub('%z', ''):gsub('^%s+', ''):gsub('%s+$', ''));
+end
+
+-- FFXI names: letters only, first letter upper case, rest lower case.
+local function normalize_name(s)
+    s = trim(s);
+    if (#s < 3 or #s > MAX_NAME_LEN or s:find('[^%a]')) then
+        return nil;
+    end
+    return s:sub(1, 1):upper() .. s:sub(2):lower();
+end
+
+-- Blacklist entry for a name, or nil.
+local function blacklisted(name)
+    if (name == nil) then return nil; end
+    return (data.blacklist or { })[tostring(name):lower()];
+end
+
+-- Fills in fields that older saves do not have.
+local function fix_event(ev)
+    ev.players = ev.players or { };
+    ev.removed = ev.removed or { };   -- players removed from the event, points kept: { { name, points } }
+    ev.tracked = ev.tracked or { };   -- dbox items this event counts: [lower name] = 'Item Name' (empty = all)
+    ev.parties = math.min(3, math.max(1, tonumber(ev.parties) or 1));
+    for _, p in ipairs(ev.players) do
+        p.points = tonumber(p.points) or 0;
+        p.party  = math.min(ev.parties, math.max(1, tonumber(p.party) or 1));
+        p.leader = (p.leader == true) and p.party > 1;
+    end
+end
+
+local function get_state(ev)
+    local st = event_state[ev];
+    if (st == nil) then
+        st = {
+            new_player = { '' },
+            amount     = { 1 },
+            pick_n     = { 6 },
+            sel_inv    = { },   -- [name] = { bool }
+            sel_pts    = { },   -- [name] = { bool }
+            invited    = { },   -- [name] = true
+            sort_pts   = { false },
+        };
+        event_state[ev] = st;
+    end
+    return st;
+end
+
+local function sel_box(tbl, name)
+    if (tbl[name] == nil) then
+        tbl[name] = { false };
+    end
+    return tbl[name];
+end
+
+local function find_player(ev, name)
+    local lname = name:lower();
+    for i, p in ipairs(ev.players) do
+        if (p.name:lower() == lname) then
+            return i, p;
+        end
+    end
+    return nil, nil;
+end
+
+-- Your own name (party slot 0), or nil when not logged in.
+local function self_name()
+    local n = normalize_name(AshitaCore:GetMemoryManager():GetParty():GetMemberName(0));
+    return n;
+end
+
+-- People in party n. Party 1 always counts you, even if you are not on the list.
+local function party_size(ev, n)
+    local c = 0;
+    local me = self_name();
+    local me_listed = false;
+    for _, p in ipairs(ev.players) do
+        if (p.party == n) then c = c + 1; end
+        if (me ~= nil and p.name == me) then me_listed = true; end
+    end
+    if (n == 1 and not me_listed) then
+        c = c + 1;
+    end
+    return c;
+end
+
+-- Puts a new player in the first party that still has room.
+local function first_open_party(ev)
+    for n = 1, ev.parties do
+        if (party_size(ev, n) < PARTY_SIZE) then
+            return n;
+        end
+    end
+    return ev.parties;
+end
+
+local function add_player(ev, raw)
+    local name = normalize_name(raw);
+    if (name == nil) then
+        set_status(('"%s" is not a valid name (3-15 letters).'):fmt(trim(raw)));
+        return false;
+    end
+    if (find_player(ev, name) ~= nil) then
+        set_status(('%s is already in this event.'):fmt(name));
+        return false;
+    end
+    local bl = blacklisted(name);
+    if (bl ~= nil) then
+        set_status(('%s is blacklisted%s. Remove them on the Blacklist tab first.'):fmt(name,
+            (bl.reason or '') ~= '' and (' (' .. bl.reason .. ')') or ''));
+        return false;
+    end
+    -- A player who was removed earlier gets their kept points back.
+    local points, restored = 0, false;
+    for i, r in ipairs(ev.removed or { }) do
+        if (r.name:lower() == name:lower()) then
+            points, restored = tonumber(r.points) or 0, true;
+            table.remove(ev.removed, i);
+            break;
+        end
+    end
+    table.insert(ev.players, { name = name, points = points, party = first_open_party(ev), leader = false });
+    save();
+    set_status(restored and ('Added %s back with %d point(s).'):fmt(name, points) or ('Added %s.'):fmt(name));
+    return true;
+end
+
+-- Keeps a removed player's points in ev.removed so they show at the bottom of the Points tab.
+local function keep_removed(ev, p)
+    ev.removed = ev.removed or { };
+    for _, r in ipairs(ev.removed) do
+        if (r.name:lower() == p.name:lower()) then
+            r.points = (tonumber(r.points) or 0) + (tonumber(p.points) or 0);
+            return;
+        end
+    end
+    table.insert(ev.removed, { name = p.name, points = tonumber(p.points) or 0 });
+end
+
+-- Returns a set of lower-case names in your party or alliance (all 18 slots).
+local function alliance_names()
+    local names = { };
+    local party = AshitaCore:GetMemoryManager():GetParty();
+    for i = 0, 17 do
+        if (party:GetMemberIsActive(i) ~= 0) then
+            local n = trim(party:GetMemberName(i));
+            if (#n > 0) then
+                names[n:lower()] = true;
+            end
+        end
+    end
+    return names;
+end
+
+-- Lower-case names in your own party (slots 0-5).
+local function own_party_names()
+    local names = { };
+    local party = AshitaCore:GetMemoryManager():GetParty();
+    for i = 0, 5 do
+        if (party:GetMemberIsActive(i) ~= 0) then
+            names[trim(party:GetMemberName(i)):lower()] = true;
+        end
+    end
+    return names;
+end
+
+-- Number of people in your own party (slots 0-5).
+local function own_party_count()
+    local party = AshitaCore:GetMemoryManager():GetParty();
+    local c = 0;
+    for i = 0, 5 do
+        if (party:GetMemberIsActive(i) ~= 0) then
+            c = c + 1;
+        end
+    end
+    return c;
+end
+
+local function target_player_name()
+    local idx = AshitaCore:GetMemoryManager():GetTarget():GetTargetIndex(0);
+    if (idx == nil or idx == 0) then
+        return nil;
+    end
+    local ent = GetEntity(idx);
+    if (ent == nil or bit.band(ent.SpawnFlags, 0x0001) ~= 0x0001) then
+        return nil;
+    end
+    return ent.Name;
+end
+
+-- Two-click confirm. First click arms it for 3 seconds, second click returns true.
+local function confirm_button(label, id)
+    local armed = ui.confirm[id] ~= nil and (os.clock() - ui.confirm[id]) < 3.0;
+    local text = armed and ('Sure?##' .. id) or (label .. '##' .. id);
+    if (armed) then
+        imgui.PushStyleColor(ImGuiCol_Button, { 0.70, 0.15, 0.15, 1.0 });
+    end
+    local clicked = imgui.Button(text);
+    if (armed) then
+        imgui.PopStyleColor(1);
+    end
+    if (clicked) then
+        if (armed) then
+            ui.confirm[id] = nil;
+            return true;
+        end
+        ui.confirm[id] = os.clock();
+    end
+    return false;
+end
+
+-- [-] [typed number] [+]   Edits tbl[1] in place.
+local function amount_box(id, tbl, min, max)
+    if (imgui.Button('-##' .. id, { 24, 0 })) then
+        tbl[1] = tbl[1] - 1;
+    end
+    imgui.SameLine();
+    imgui.PushItemWidth(60);
+    imgui.InputInt('##' .. id, tbl, 0, 0);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    if (imgui.Button('+##' .. id, { 24, 0 })) then
+        tbl[1] = tbl[1] + 1;
+    end
+    if (tbl[1] < min) then tbl[1] = min; end
+    if (tbl[1] > max) then tbl[1] = max; end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Invites
+--   Party 1 is your party:          /pcmd add <name>
+--   Party 2/3 leader:               /acmd add <name>  (invites their party into your alliance)
+--   Party 2/3 other members:        their leader invites them (use "Tell Leaders").
+----------------------------------------------------------------------------------------------------
+local function invite_command(ev, p)
+    if (ev.parties == 1 or p.party == 1) then
+        return ('/pcmd add %s'):fmt(p.name);
+    end
+    if (p.leader) then
+        return ('/acmd add %s'):fmt(p.name);
+    end
+    return nil;
+end
+
+local function queue_invites(ev, players)
+    local in_alliance = alliance_names();
+    local st = get_state(ev);
+    local added, own, skipped, blocked = 0, 0, 0, 0;
+    for _, p in ipairs(players) do
+        local cmd = invite_command(ev, p);
+        local dup = false;
+        for _, q in ipairs(invite.queue) do
+            if (q.name == p.name) then dup = true; break; end
+        end
+        if (blacklisted(p.name) ~= nil) then
+            blocked = blocked + 1;
+        elseif (cmd == nil) then
+            skipped = skipped + 1;
+        elseif (not dup and not in_alliance[p.name:lower()]) then
+            table.insert(invite.queue, { cmd = cmd, name = p.name });
+            st.invited[p.name] = true;
+            added = added + 1;
+            if (cmd:sub(1, 5) == '/pcmd') then own = own + 1; end
+        end
+    end
+
+    local free = PARTY_SIZE - own_party_count();
+    local text;
+    if (added == 0) then
+        text = 'Nobody to invite (already in alliance or already queued).';
+    elseif (own > free) then
+        text = ('Queued %d invites, but your party only has %d open slots.'):fmt(added, free);
+    else
+        text = ('Queued %d invite(s).'):fmt(added);
+    end
+    if (skipped > 0) then
+        text = text .. (' %d are in party 2/3 and get invited by their leader.'):fmt(skipped);
+    end
+    if (blocked > 0) then
+        text = text .. (' Skipped %d blacklisted.'):fmt(blocked);
+    end
+    set_status(text);
+end
+
+-- Invites that were sent and not answered yet, oldest first: { name = 'Bob', time = os.clock() }
+invite.pending = { };
+invite.last_check = 0;
+local INVITE_TIMEOUT = 90;   -- seconds before an unanswered "(invited)" mark is dropped
+
+-- Clears the "(invited)" mark for a player in every event.
+local function clear_invited(name)
+    for _, st in pairs(event_state) do
+        st.invited[name] = nil;
+    end
+end
+
+-- Called with the answer to the oldest unanswered invite.
+local function invite_answered(text)
+    local item = table.remove(invite.pending, 1);
+    if (item ~= nil) then
+        clear_invited(item.name);
+        set_status(text:fmt(item.name));
+    end
+end
+
+local function process_invites()
+    local now = os.clock();
+
+    -- Accepted invites: the player shows up in your party/alliance. Unanswered ones time out.
+    if (#invite.pending > 0 and now - invite.last_check >= 0.5) then
+        invite.last_check = now;
+        local in_alliance = alliance_names();
+        for i = #invite.pending, 1, -1 do
+            local item = invite.pending[i];
+            if (in_alliance[item.name:lower()] or now - item.time > INVITE_TIMEOUT) then
+                table.remove(invite.pending, i);
+                clear_invited(item.name);
+            end
+        end
+    end
+
+    if (#invite.queue == 0 or now < invite.next) then
+        return;
+    end
+    local item = table.remove(invite.queue, 1);
+    AshitaCore:GetChatManager():QueueCommand(1, item.cmd);
+    if (item.name ~= '' and (item.cmd:find('^/pcmd add') or item.cmd:find('^/acmd add'))) then
+        table.insert(invite.pending, { name = item.name, time = now });
+    end
+    invite.next = now + math.max(0.5, tonumber(data.invite_delay) or 2.0);
+end
+
+-- Queues one command for one player (used by the row buttons).
+local function queue_player_command(ev, p, cmd, mark_invited)
+    for _, q in ipairs(invite.queue) do
+        if (q.cmd == cmd) then return; end
+    end
+    table.insert(invite.queue, { cmd = cmd, name = mark_invited and p.name or '' });
+    if (mark_invited) then
+        get_state(ev).invited[p.name] = true;
+    end
+end
+
+-- Sends each party 2/3 leader a /tell with the names they should invite.
+local function tell_leaders(ev)
+    local sent = 0;
+    for n = 2, ev.parties do
+        local leader, members = nil, { };
+        for _, p in ipairs(ev.players) do
+            if (p.party == n) then
+                if (p.leader) then leader = p.name; else members[#members + 1] = p.name; end
+            end
+        end
+        if (leader ~= nil and #members > 0) then
+            -- Keep each tell short enough for the chat line.
+            local line = ('Party %d invites: '):fmt(n);
+            local parts = { };
+            for _, m in ipairs(members) do
+                if (#line + #table.concat(parts, ', ') + #m > 100) then
+                    table.insert(invite.queue, { cmd = ('/tell %s %s%s'):fmt(leader, line, table.concat(parts, ', ')), name = '' });
+                    parts = { };
+                end
+                parts[#parts + 1] = m;
+            end
+            table.insert(invite.queue, { cmd = ('/tell %s %s%s'):fmt(leader, line, table.concat(parts, ', ')), name = '' });
+            sent = sent + 1;
+        end
+    end
+    if (sent == 0) then
+        set_status('Mark a leader in party 2/3 (Lead box) and give that party some members first.');
+    else
+        set_status(('Sending party lists to %d leader(s).'):fmt(sent));
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- /sea capture (screen reading through Windows OCR)
+----------------------------------------------------------------------------------------------------
+local ffi = require('ffi');
+pcall(ffi.cdef, [[
+    unsigned long GetCurrentProcessId(void);
+    void* ShellExecuteA(void* hwnd, const char* op, const char* file, const char* params, const char* dir, int show);
+]]);
+local shell32 = nil;
+
+local function capture_dir()
+    return ('%s\\capture'):fmt(addon.path);
+end
+
+local function read_lines(path)
+    local f = io.open(path, 'r');
+    if (f == nil) then return nil; end
+    local out = { };
+    for line in f:lines() do
+        line = trim(line:gsub('^\239\187\191', ''));
+        if (#line > 0) then out[#out + 1] = line; end
+    end
+    f:close();
+    return out;
+end
+
+local function start_capture(hint)
+    if (capture.running) then
+        return;
+    end
+    local script = ('%s\\seacapture.ps1'):fmt(addon.path);
+    if (not ashita.fs.exists(script)) then
+        set_status('seacapture.ps1 is missing from the addon folder.');
+        return;
+    end
+    local dir = capture_dir();
+    for _, f in ipairs({ 'captured.txt', 'names.txt', 'error.txt' }) do
+        os.remove(dir .. '\\' .. f);
+    end
+
+    if (shell32 == nil) then
+        local ok, lib = pcall(ffi.load, 'shell32');
+        if (not ok) then
+            set_status('Could not load shell32 to start the capture helper.');
+            return;
+        end
+        shell32 = lib;
+    end
+    hint = (hint or ''):gsub('[^%a]', '');
+    local args = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" -ProcessId %d -OutDir "%s" -Hint "%s"'):fmt(
+        script, tonumber(ffi.C.GetCurrentProcessId()), dir, hint);
+    capture.hint = hint:lower();
+    -- FFXI is a 32-bit program, so plain powershell.exe would start the 32-bit PowerShell.
+    -- Sysnative reaches the 64-bit one, which has the full Windows OCR support.
+    local windir = os.getenv('WINDIR') or 'C:\\Windows';
+    local exe = windir .. '\\Sysnative\\WindowsPowerShell\\v1.0\\powershell.exe';
+    if (not ashita.fs.exists(exe)) then
+        exe = 'powershell.exe';
+    end
+    local r = shell32.ShellExecuteA(nil, 'open', exe, args, nil, 0);
+    if (tonumber(ffi.cast('intptr_t', r)) <= 32) then
+        set_status('Could not start PowerShell for the capture.');
+        return;
+    end
+
+    capture.running = true;
+    capture.hidden  = true;
+    capture.started = os.clock();
+    set_status('Reading the screen...');
+end
+
+-- The game's /sea name search only returns names that start with what you typed, and the
+-- game font's M reads as N to OCR. So when the start of a captured name differs from what
+-- you typed in at most one letter, use your spelling. Typed "m", read "Nablung" -> "Mablung".
+local function fix_with_hint(name, hint)
+    if (name == nil or hint == nil or #hint < 1 or #name < #hint) then
+        return name;
+    end
+    local head = name:sub(1, #hint):lower();
+    if (head == hint) then
+        return name;
+    end
+    local diff = 0;
+    for i = 1, #hint do
+        if (head:sub(i, i) ~= hint:sub(i, i)) then diff = diff + 1; end
+    end
+    if (diff == 1) then
+        return normalize_name(hint .. name:sub(#hint + 1));
+    end
+    return name;
+end
+
+local function poll_capture(ev)
+    if (not capture.running or os.clock() - capture.last_poll < 0.25) then
+        return;
+    end
+    capture.last_poll = os.clock();
+    local dir = capture_dir();
+
+    -- Show our window again once the screenshot is taken (or after 5 seconds at most).
+    if (capture.hidden and (ashita.fs.exists(dir .. '\\captured.txt') or os.clock() - capture.started > 5)) then
+        capture.hidden = false;
+    end
+
+    local err = read_lines(dir .. '\\error.txt');
+    if (err ~= nil) then
+        capture.running, capture.hidden = false, false;
+        set_status('Capture failed: ' .. (err[1] or 'unknown error'));
+        return;
+    end
+
+    local names = read_lines(dir .. '\\names.txt');
+    if (names == nil) then
+        if (os.clock() - capture.started > 30) then
+            capture.running, capture.hidden = false, false;
+            set_status('Capture timed out.');
+        end
+        return;
+    end
+
+    capture.running, capture.hidden = false, false;
+    -- Each capture replaces the list, so it only shows what is in the Search Results now.
+    capture.entries = { };
+    local have, added = { }, 0;
+    for _, n in ipairs(names) do
+        local nn = fix_with_hint(normalize_name(n), capture.hint);
+        if (nn ~= nil and not have[nn:lower()]) then
+            have[nn:lower()] = true;
+            -- Players already in the event start unchecked.
+            local in_event = ev ~= nil and find_player(ev, nn) ~= nil;
+            capture.entries[#capture.entries + 1] = { name = { nn }, check = { not in_event and blacklisted(nn) == nil } };
+            added = added + 1;
+        end
+    end
+    set_status(added == 0 and 'No Search Results rows found. Make sure the game Search Results list is on screen.'
+        or ('Capture found %d name(s). Check who to add, fix any misread names, then press Add Checked.'):fmt(added));
+end
+
+local function draw_capture(ev)
+    if (capture.running) then
+        imgui.TextColored(COLOR_GOLD, 'Reading the screen...');
+    elseif (imgui.Button('Capture Search Results')) then
+        start_capture(get_state(ev).new_player[1]);
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Open the game Search Results (/sea all ...) first. Reads the names on screen with Windows OCR. Each capture replaces the list. Type part of the name first (e.g. matt) to help with misread letters.');
+    end
+    if (#capture.entries == 0) then
+        return;
+    end
+    imgui.SameLine();
+    if (imgui.Button('Check All##cap')) then
+        for _, e in ipairs(capture.entries) do e.check[1] = true; end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Check None##cap')) then
+        for _, e in ipairs(capture.entries) do e.check[1] = false; end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Clear List##cap')) then
+        capture.entries = { };
+        return;
+    end
+
+    local n = 0;
+    for _, e in ipairs(capture.entries) do if (e.check[1]) then n = n + 1; end end
+    imgui.SameLine();
+    if (imgui.Button(('Add Checked (%d)'):fmt(n))) then
+        local keep, added = { }, 0;
+        for _, e in ipairs(capture.entries) do
+            local name = normalize_name(e.name[1]);
+            if (e.check[1] and name ~= nil and find_player(ev, name) == nil and blacklisted(name) == nil) then
+                table.insert(ev.players, { name = name, points = 0, party = first_open_party(ev), leader = false });
+                added = added + 1;
+            elseif (not e.check[1]) then
+                keep[#keep + 1] = e;
+            end
+        end
+        capture.entries = keep;
+        save();
+        set_status(('Added %d player(s) from the capture.'):fmt(added));
+    end
+
+    -- Captured names: checkbox + editable name, 3 per row.
+    if (imgui.BeginTable('##capture', 3, ImGuiTableFlags_SizingStretchSame)) then
+        for i, e in ipairs(capture.entries) do
+            imgui.TableNextColumn();
+            imgui.PushID('cap' .. i);
+            imgui.Checkbox('##c', e.check);
+            imgui.SameLine();
+            local bl = blacklisted(normalize_name(e.name[1]));
+            if (bl ~= nil) then
+                imgui.TextColored(COLOR_RED, 'BL');
+                if (imgui.IsItemHovered()) then
+                    imgui.SetTooltip(('Blacklisted%s. Will not be added.'):fmt((bl.reason or '') ~= '' and (': ' .. bl.reason) or ''));
+                end
+                imgui.SameLine();
+            end
+            imgui.PushItemWidth(-1);
+            imgui.InputText('##n', e.name, MAX_NAME_LEN + 1);
+            imgui.PopItemWidth();
+            imgui.PopID();
+        end
+        imgui.EndTable();
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Discord upload
+----------------------------------------------------------------------------------------------------
+local function valid_webhook(url)
+    url = trim(url);
+    return url:match('^https://discord%.com/api/webhooks/%d+/[%w_%-]+$') ~= nil
+        or url:match('^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+$') ~= nil
+        or url:match('^https://ptb%.discord%.com/api/webhooks/%d+/[%w_%-]+$') ~= nil
+        or url:match('^https://canary%.discord%.com/api/webhooks/%d+/[%w_%-]+$') ~= nil;
+end
+
+local function json_string(s)
+    s = s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', ''):gsub('\t', ' ');
+    s = s:gsub('[%z\1-\31]', '');
+    return '"' .. s .. '"';
+end
+
+-- Builds the messages (each under Discord's 2000 character limit).
+local function build_discord_messages(ev)
+    local order = { };
+    for i = 1, #ev.players do order[i] = ev.players[i]; end
+    table.sort(order, function (a, b)
+        if (a.points == b.points) then return a.name < b.name; end
+        return a.points > b.points;
+    end);
+
+    local total = 0;
+    for _, p in ipairs(order) do total = total + p.points; end
+
+    local header = ('**%s** - %s - %d players, %d points total'):fmt(ev.name, os.date('%Y-%m-%d %H:%M'), #order, total);
+    local rows = { };
+    for i, p in ipairs(order) do
+        local party = (ev.parties > 1) and ('P%d%s'):fmt(p.party, p.leader and '*' or '') or '';
+        rows[#rows + 1] = ('%-4d %-16s %6d  %s'):fmt(i, p.name, p.points, party);
+    end
+    local title = ('%-4s %-16s %6s  %s'):fmt('#', 'Player', 'Points', ev.parties > 1 and 'Party' or '');
+
+    local messages = { };
+    local cur = header .. '\n```\n' .. title .. '\n';
+    for _, r in ipairs(rows) do
+        if (#cur + #r + 5 > 1900) then
+            messages[#messages + 1] = cur .. '```';
+            cur = '```\n' .. title .. '\n';
+        end
+        cur = cur .. r .. '\n';
+    end
+    if (#rows == 0) then
+        cur = cur .. '(no players)\n';
+    end
+    messages[#messages + 1] = cur .. '```';
+    return messages;
+end
+
+-- Tries LuaSec (bundled with newer Ashita), then falls back to Windows curl.exe.
+local function post_webhook(url, body)
+    local ok_https, https = pcall(require, 'socket.ssl.https');
+    if (not ok_https) then
+        ok_https, https = pcall(require, 'ssl.https');
+    end
+    local ok_ltn, ltn12 = pcall(require, 'socket.ltn12');
+    if (not ok_ltn) then
+        ok_ltn, ltn12 = pcall(require, 'ltn12');
+    end
+
+    if (ok_https and ok_ltn) then
+        local resp = { };
+        local ok, r, code = pcall(https.request, {
+            url     = url,
+            method  = 'POST',
+            headers = { ['Content-Type'] = 'application/json', ['Content-Length'] = tostring(#body) },
+            source  = ltn12.source.string(body),
+            sink    = ltn12.sink.table(resp),
+        });
+        if (ok and r ~= nil) then
+            code = tonumber(code) or 0;
+            return code >= 200 and code < 300, ('HTTP %d'):fmt(code);
+        end
+    end
+
+    -- Fallback: curl.exe (included with Windows 10 and 11).
+    local file = ('%s\\discord_upload.json'):fmt(addon.path or '.');
+    local f = io.open(file, 'wb');
+    if (f == nil) then
+        return false, 'could not write the temp file';
+    end
+    f:write(body);
+    f:close();
+    local cmd = ('curl.exe -s -o NUL -w "%%{http_code}" -H "Content-Type: application/json" -X POST --data-binary "@%s" "%s"'):fmt(file, url);
+    local p = io.popen(cmd);
+    if (p == nil) then
+        os.remove(file);
+        return false, 'no HTTPS library and curl.exe could not run';
+    end
+    local out = p:read('*a') or '';
+    p:close();
+    os.remove(file);
+    local code = tonumber(out:match('%d+')) or 0;
+    return code >= 200 and code < 300, ('HTTP %d (curl)'):fmt(code);
+end
+
+local function upload_event(ev)
+    local url = trim(data.webhook);
+    if (not valid_webhook(url)) then
+        set_status('Set a Discord webhook URL first (Discord section on the main screen).');
+        return;
+    end
+    local messages = build_discord_messages(ev);
+    for i, m in ipairs(messages) do
+        local body = ('{"username":"Event Tracker","content":%s}'):fmt(json_string(m));
+        local ok, info = post_webhook(url, body);
+        if (not ok) then
+            set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, info));
+            return;
+        end
+    end
+    set_status(('Uploaded "%s" to Discord (%d message%s).'):fmt(ev.name, #messages, #messages == 1 and '' or 's'));
+end
+
+----------------------------------------------------------------------------------------------------
+-- Main window: event list
+----------------------------------------------------------------------------------------------------
+local function draw_discord_settings()
+    if (imgui.CollapsingHeader('Discord')) then
+        imgui.TextColored(COLOR_GREY, 'Discord channel > Edit Channel > Integrations > Webhooks > Copy Webhook URL');
+        imgui.PushItemWidth(-90);
+        imgui.InputText('##webhook', ui.webhook, 256, ImGuiInputTextFlags_Password);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        if (imgui.Button('Save URL')) then
+            local url = trim(ui.webhook[1]);
+            if (#url > 0 and not valid_webhook(url)) then
+                set_status('That does not look like a Discord webhook URL.');
+            else
+                data.webhook = url;
+                save();
+                set_status(#url > 0 and 'Webhook saved.' or 'Webhook cleared.');
+            end
+        end
+        imgui.TextColored(valid_webhook(data.webhook) and COLOR_GREEN or COLOR_GREY,
+            valid_webhook(data.webhook) and 'Webhook is set.' or 'No webhook set.');
+    end
+end
+
+local function draw_event_list()
+    imgui.Text('New event:');
+    imgui.SameLine();
+    imgui.PushItemWidth(220);
+    local enter = imgui.InputText('##new_event', ui.new_event, MAX_EVENT_LEN, ImGuiInputTextFlags_EnterReturnsTrue);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    if (imgui.Button('Add Event') or enter) then
+        local name = trim(ui.new_event[1]);
+        if (#name == 0) then
+            set_status('Type an event name first.');
+        else
+            local exists = false;
+            for _, ev in ipairs(data.events) do
+                if (ev.name:lower() == name:lower()) then exists = true; break; end
+            end
+            if (exists) then
+                set_status(('"%s" already exists.'):fmt(name));
+            else
+                table.insert(data.events, { name = name, parties = 1, players = { } });
+                save();
+                ui.new_event[1] = '';
+                set_status(('Added event "%s".'):fmt(name));
+            end
+        end
+    end
+
+    draw_discord_settings();
+    imgui.Separator();
+
+    if (#data.events == 0) then
+        imgui.TextColored(COLOR_GREY, 'No events yet. Add one above, for example "Waking The Beast".');
+        return;
+    end
+
+    local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_SizingStretchProp);
+    if (imgui.BeginTable('##events', 4, flags)) then
+        imgui.TableSetupColumn('Event', ImGuiTableColumnFlags_WidthStretch);
+        imgui.TableSetupColumn('Players', ImGuiTableColumnFlags_WidthFixed, 55);
+        imgui.TableSetupColumn('Parties', ImGuiTableColumnFlags_WidthFixed, 55);
+        imgui.TableSetupColumn('##remove', ImGuiTableColumnFlags_WidthFixed, 60);
+        imgui.TableHeadersRow();
+
+        local remove_idx = nil;
+        for i, ev in ipairs(data.events) do
+            imgui.TableNextRow();
+            imgui.TableNextColumn();
+            if (imgui.Selectable(('%s##ev%d'):fmt(ev.name, i), false)) then
+                ui.current = i;
+            end
+            if (imgui.IsItemHovered()) then
+                imgui.SetTooltip('Click to open this event.');
+            end
+            imgui.TableNextColumn();
+            imgui.Text(tostring(#(ev.players or { })));
+            imgui.TableNextColumn();
+            imgui.Text(tostring(ev.parties or 1));
+            imgui.TableNextColumn();
+            if (confirm_button('Remove', 'rmev' .. i)) then
+                remove_idx = i;
+            end
+        end
+        imgui.EndTable();
+
+        if (remove_idx ~= nil) then
+            local ev = table.remove(data.events, remove_idx);
+            save();
+            set_status(('Removed event "%s".'):fmt(ev.name));
+        end
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Event view: Players tab
+----------------------------------------------------------------------------------------------------
+local function draw_add_players(ev, st)
+    imgui.Text('Search / add:');
+    imgui.SameLine();
+    imgui.PushItemWidth(140);
+    local enter = imgui.InputText('##new_player', st.new_player, MAX_NAME_LEN + 1, ImGuiInputTextFlags_EnterReturnsTrue);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    if (imgui.Button('Add Player') or enter) then
+        if (add_player(ev, st.new_player[1])) then
+            st.new_player[1] = '';
+        end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Add Target')) then
+        local n = target_player_name();
+        if (n == nil) then
+            set_status('Target a player first.');
+        else
+            add_player(ev, n);
+        end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Add Party')) then
+        local party = AshitaCore:GetMemoryManager():GetParty();
+        local c = 0;
+        for i = 0, 17 do
+            if (party:GetMemberIsActive(i) ~= 0) then
+                local n = normalize_name(party:GetMemberName(i));
+                if (n ~= nil and find_player(ev, n) == nil and blacklisted(n) == nil) then
+                    table.insert(ev.players, { name = n, points = 0, party = first_open_party(ev), leader = false });
+                    c = c + 1;
+                end
+            end
+        end
+        save();
+        set_status(('Added %d party/alliance member(s).'):fmt(c));
+    end
+
+    -- Runs the game's /sea all <name>. Results show in the game's Search menu.
+    local typed = trim(st.new_player[1]);
+    if (#typed > 0 and not typed:find('[^%a]')) then
+        if (imgui.Button(('Search Online for "%s"'):fmt(typed))) then
+            AshitaCore:GetChatManager():QueueCommand(1, ('/sea all %s'):fmt(typed));
+            set_status('Results open in the game Search menu. Type the name you want here and press Add Player.');
+        end
+        if (imgui.IsItemHovered()) then
+            imgui.SetTooltip('Runs /sea all <name>. The results show in the game menu, not in this window.');
+        end
+        imgui.SameLine();
+    end
+    draw_capture(ev);
+end
+
+local function draw_alliance_controls(ev, st)
+    imgui.Text('Parties:');
+    imgui.SameLine();
+    local box = { ev.parties };
+    amount_box('parties', box, 1, 3);
+    if (box[1] ~= ev.parties) then
+        ev.parties = box[1];
+        fix_event(ev);
+        save();
+    end
+    if (ev.parties > 1) then
+        imgui.SameLine();
+        if (imgui.Button('Auto Split')) then
+            -- Fills party 1 (you count as one of its 6), then 2, then 3 in list order.
+            -- The first player of party 2/3 becomes its leader.
+            local me = self_name();
+            local slot = 1;   -- your own slot in party 1
+            for _, p in ipairs(ev.players) do
+                p.leader = false;
+                if (me ~= nil and p.name == me) then
+                    p.party = 1;
+                else
+                    p.party = math.min(ev.parties, math.floor(slot / PARTY_SIZE) + 1);
+                    slot = slot + 1;
+                end
+            end
+            for n = 2, ev.parties do
+                for _, p in ipairs(ev.players) do
+                    if (p.party == n) then p.leader = true; break; end
+                end
+            end
+            save();
+            set_status('Players split into parties of 6.');
+        end
+        imgui.SameLine();
+        if (imgui.Button('Tell Leaders')) then
+            tell_leaders(ev);
+        end
+        if (imgui.IsItemHovered()) then
+            imgui.SetTooltip('Sends each party 2/3 leader a /tell listing who they should invite.');
+        end
+
+        imgui.Text('Move selected to:');
+        for n = 1, ev.parties do
+            imgui.SameLine();
+            if (imgui.Button(('Party %d##mv'):fmt(n))) then
+                for _, p in ipairs(ev.players) do
+                    if (sel_box(st.sel_inv, p.name)[1]) then
+                        p.party = n;
+                        if (n == 1) then p.leader = false; end
+                    end
+                end
+                save();
+            end
+        end
+
+        -- Live counts from the game: slots 0-5 are your party, 6-11 and 12-17 the other alliance parties.
+        local live = { 0, 0, 0 };
+        local party = AshitaCore:GetMemoryManager():GetParty();
+        for i = 0, 17 do
+            if (party:GetMemberIsActive(i) ~= 0) then
+                local n = math.floor(i / 6) + 1;
+                live[n] = live[n] + 1;
+            end
+        end
+        local parts = { };
+        for n = 1, ev.parties do
+            parts[#parts + 1] = ('P%d: %d/6 (planned %d)'):fmt(n, live[n], party_size(ev, n));
+        end
+        imgui.TextColored(COLOR_BLUE, table.concat(parts, '   ') .. '   (P1 = your party)');
+    end
+end
+
+-- Removes the selected players (sel = st.sel_inv or st.sel_pts), or everyone when sel is nil.
+local function remove_players(ev, st, sel)
+    local keep, removed = { }, 0;
+    for _, p in ipairs(ev.players) do
+        if (sel == nil or sel_box(sel, p.name)[1]) then
+            keep_removed(ev, p);
+            st.sel_inv[p.name] = nil;
+            st.sel_pts[p.name] = nil;
+            st.invited[p.name] = nil;
+            removed = removed + 1;
+        else
+            keep[#keep + 1] = p;
+        end
+    end
+    if (removed == 0) then
+        set_status('No players selected.');
+        return;
+    end
+    -- Rebuild the list in place so the saved table keeps its identity.
+    for i = #ev.players, 1, -1 do ev.players[i] = nil; end
+    for i, p in ipairs(keep) do ev.players[i] = p; end
+    save();
+    set_status(('Removed %d player(s).'):fmt(removed));
+end
+
+local function count_selected(ev, sel)
+    local n = 0;
+    for _, p in ipairs(ev.players) do
+        if (sel_box(sel, p.name)[1]) then n = n + 1; end
+    end
+    return n;
+end
+
+----------------------------------------------------------------------------------------------------
+-- Share points in chat (same channels as dboxtracker)
+----------------------------------------------------------------------------------------------------
+local SHARE_MODES = {
+    { label = 'Say',        cmd = '/s'  },
+    { label = 'Tell',       cmd = '/t'  },
+    { label = 'Party',      cmd = '/p'  },
+    { label = 'Linkshell',  cmd = '/l'  },
+    { label = 'Linkshell2', cmd = '/l2' },
+    { label = 'Yell',       cmd = '/y'  },
+    { label = 'Shout',      cmd = '/sh' },
+};
+-- HorizonXI (LandSandBoat) keeps at most 128 bytes of a chat or tell message (Str[128] / Mes[128]
+-- in the chat packets) and cuts off the rest. Lines are kept to 120 bytes after the /p, /l, /t Name
+-- part, which leaves a safety margin, and a long list is split into several lines.
+local MAX_CHAT_LINE = 120;
+
+local share = {
+    req  = false,
+    mode = { 0 },
+    tell = { '' },
+};
+
+local function chat_safe(text)
+    return (tostring(text):gsub('%c', ''));
+end
+
+-- Builds the chat lines for the selected players, highest points first.
+local function share_lines(ev, st)
+    local list = { };
+    for _, p in ipairs(ev.players) do
+        if (sel_box(st.sel_pts, p.name)[1]) then list[#list + 1] = p; end
+    end
+    table.sort(list, function (a, b)
+        if (a.points == b.points) then return a.name < b.name; end
+        return a.points > b.points;
+    end);
+    local lines = { };
+    local title = chat_safe(ev.name);
+    if (#title > 40) then title = title:sub(1, 40); end   -- leave room for names on every line
+    local head = title .. ' points: ';
+    local cur = head;
+    for i, p in ipairs(list) do
+        local part = ('%s %d'):fmt(p.name, p.points);
+        if (cur ~= head and #cur + #part + 2 > MAX_CHAT_LINE - 8) then   -- 8 = room for " (1/3)"
+            lines[#lines + 1] = cur;
+            cur = head;
+        end
+        cur = cur .. ((cur == head) and '' or ', ') .. part;
+    end
+    if (cur ~= head) then lines[#lines + 1] = cur; end
+    -- Number the lines when there is more than one, e.g. "(1/3)".
+    if (#lines > 1) then
+        for i = 1, #lines do
+            local tag = (' (%d/%d)'):fmt(i, #lines);
+            if (#lines[i] + #tag <= MAX_CHAT_LINE) then lines[i] = lines[i] .. tag; end
+        end
+    end
+    return lines;
+end
+
+-- Sends chat lines in the channel picked in the share popup.
+local function send_lines(lines)
+    local mode = SHARE_MODES[share.mode[1] + 1];
+    if (#lines == 0) then
+        set_status('Nothing to share.');
+        return false;
+    end
+    local prefix = mode.cmd;
+    if (mode.label == 'Tell') then
+        local who = trim(share.tell[1]);
+        if (not who:match('^%a+$') or #who < 3 or #who > 15) then
+            set_status('Enter the name of the player to send the tell to (letters only).');
+            return false;
+        end
+        prefix = ('%s %s'):fmt(mode.cmd, who);
+    end
+    -- Sent through the same queue as invites, so several lines go out with the invite delay.
+    for _, l in ipairs(lines) do
+        table.insert(invite.queue, { cmd = ('%s %s'):fmt(prefix, l), name = '' });
+    end
+    set_status(('Sharing %d line(s) in %s.'):fmt(#lines, mode.label));
+    return true;
+end
+
+local function send_share(ev, st)
+    local lines = share_lines(ev, st);
+    if (#lines == 0) then
+        set_status('Select the players to share first.');
+        return false;
+    end
+    return send_lines(lines);
+end
+
+-- Channel picker used by both share popups. Returns true when Send was pressed.
+local function draw_share_channels()
+    for i, m in ipairs(SHARE_MODES) do
+        if (imgui.RadioButton(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.mode[1] == i - 1)) then
+            share.mode[1] = i - 1;
+        end
+    end
+    if (SHARE_MODES[share.mode[1] + 1].label == 'Tell') then
+        imgui.PushItemWidth(150);
+        imgui.InputText('Player name##share_tell', share.tell, 16);
+        imgui.PopItemWidth();
+    end
+    imgui.Separator();
+    local send = imgui.Button('Send##share_send');
+    imgui.SameLine();
+    if (imgui.Button('Cancel##share_cancel')) then
+        imgui.CloseCurrentPopup();
+    end
+    return send;
+end
+
+local function draw_share_popup(ev, st)
+    if (share.req) then
+        imgui.OpenPopup('Share Points##et_share');
+        share.req = false;
+    end
+    if (not imgui.BeginPopup('Share Points##et_share')) then
+        return;
+    end
+    local lines = share_lines(ev, st);
+    imgui.Text(('Share points for %d selected player(s)'):fmt(count_selected(ev, st.sel_pts)));
+    for _, l in ipairs(lines) do
+        imgui.TextColored(COLOR_GREY, l);
+    end
+    imgui.Separator();
+    for i, m in ipairs(SHARE_MODES) do
+        if (imgui.RadioButton(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.mode[1] == i - 1)) then
+            share.mode[1] = i - 1;
+        end
+    end
+    if (SHARE_MODES[share.mode[1] + 1].label == 'Tell') then
+        imgui.PushItemWidth(150);
+        imgui.InputText('Player name##share_tell', share.tell, 16);
+        imgui.PopItemWidth();
+    end
+    imgui.Separator();
+    if (imgui.Button('Send##share_send')) then
+        if (send_share(ev, st)) then imgui.CloseCurrentPopup(); end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Cancel##share_cancel')) then
+        imgui.CloseCurrentPopup();
+    end
+    imgui.EndPopup();
+end
+
+local function draw_players_tab(ev, st)
+    draw_add_players(ev, st);
+    imgui.Separator();
+    draw_alliance_controls(ev, st);
+    imgui.Separator();
+
+    -- Selection and invite controls.
+    if (imgui.Button('Select All##inv')) then
+        for _, p in ipairs(ev.players) do sel_box(st.sel_inv, p.name)[1] = true; end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Select None##inv')) then
+        for _, p in ipairs(ev.players) do sel_box(st.sel_inv, p.name)[1] = false; end
+    end
+    imgui.SameLine();
+    -- The Random box can only go as high as the number of players it can pick from
+    -- (on the list, not in your party/alliance, not invited yet).
+    local pickable = 0;
+    do
+        local in_alliance = alliance_names();
+        for _, p in ipairs(ev.players) do
+            if (not in_alliance[p.name:lower()] and not st.invited[p.name] and blacklisted(p.name) == nil) then
+                pickable = pickable + 1;
+            end
+        end
+    end
+    imgui.Text(('  Random (of %d)'):fmt(pickable));
+    imgui.SameLine();
+    amount_box('pick_n', st.pick_n, math.min(1, pickable), math.max(0, pickable));
+    imgui.SameLine();
+    if (imgui.Button('Pick##random_n')) then
+        -- Picks N random players who are not in your alliance and not invited yet.
+        local in_alliance = alliance_names();
+        local pool = { };
+        for _, p in ipairs(ev.players) do
+            sel_box(st.sel_inv, p.name)[1] = false;
+            if (not in_alliance[p.name:lower()] and not st.invited[p.name] and blacklisted(p.name) == nil) then
+                pool[#pool + 1] = p.name;
+            end
+        end
+        for i = #pool, 2, -1 do
+            local j = math.random(i);
+            pool[i], pool[j] = pool[j], pool[i];
+        end
+        local n = math.min(st.pick_n[1], #pool);
+        for i = 1, n do sel_box(st.sel_inv, pool[i])[1] = true; end
+        set_status(('Randomly picked %d player(s).'):fmt(n));
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Randomly selects N players who are not in your party/alliance and have not been invited yet.');
+    end
+
+    local selected = { };
+    for _, p in ipairs(ev.players) do
+        if (sel_box(st.sel_inv, p.name)[1]) then
+            selected[#selected + 1] = p;
+        end
+    end
+
+    if (imgui.Button(('Invite Selected (%d)'):fmt(#selected))) then
+        queue_invites(ev, selected);
+    end
+    imgui.SameLine();
+    if (imgui.Button('Invite All')) then
+        queue_invites(ev, ev.players);
+    end
+    imgui.SameLine();
+    if (imgui.Button('Reset Invited')) then
+        st.invited = { };
+    end
+    if (#invite.queue > 0) then
+        imgui.SameLine();
+        if (imgui.Button(('Cancel Queue (%d)'):fmt(#invite.queue))) then
+            invite.queue = { };
+            set_status('Invite queue cleared.');
+        end
+    end
+    if (confirm_button(('Remove Selected (%d)'):fmt(count_selected(ev, st.sel_inv)), 'rmsel_inv')) then
+        remove_players(ev, st, st.sel_inv);
+    end
+    imgui.SameLine();
+    if (confirm_button('Remove All', 'rmall_inv')) then
+        remove_players(ev, st, nil);
+    end
+    imgui.TextColored(COLOR_GREY, ('Your party: %d/6   Invite delay: %.1fs   Green = in your party/alliance'):fmt(own_party_count(), data.invite_delay));
+
+    imgui.Separator();
+
+    if (#ev.players == 0) then
+        imgui.TextColored(COLOR_GREY, 'No players yet.');
+        return;
+    end
+
+    local alliance = ev.parties > 1;
+    local in_alliance = alliance_names();
+    local cols = alliance and 6 or 4;
+    local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_ScrollY, ImGuiTableFlags_SizingStretchProp);
+    if (imgui.BeginTable('##players', cols, flags, { 0, -1 })) then
+        imgui.TableSetupScrollFreeze(0, 1);
+        imgui.TableSetupColumn('##sel', ImGuiTableColumnFlags_WidthFixed, 24);
+        imgui.TableSetupColumn('Player', ImGuiTableColumnFlags_WidthStretch);
+        if (alliance) then
+            imgui.TableSetupColumn('Party', ImGuiTableColumnFlags_WidthFixed, 40);
+            imgui.TableSetupColumn('Lead', ImGuiTableColumnFlags_WidthFixed, 34);
+        end
+        imgui.TableSetupColumn('Points', ImGuiTableColumnFlags_WidthFixed, 50);
+        imgui.TableSetupColumn('Actions', ImGuiTableColumnFlags_WidthFixed, 280);
+        imgui.TableHeadersRow();
+
+        local remove_idx = nil;
+        for i, p in ipairs(ev.players) do
+            imgui.PushID('pl' .. i);
+            imgui.TableNextRow();
+            imgui.TableNextColumn();
+            imgui.Checkbox('##sel', sel_box(st.sel_inv, p.name));
+            imgui.TableNextColumn();
+            local bl = blacklisted(p.name);
+            if (bl ~= nil) then
+                imgui.TextColored(COLOR_RED, p.name .. ' (blacklisted)');
+                if (imgui.IsItemHovered() and (bl.reason or '') ~= '') then
+                    imgui.SetTooltip(bl.reason);
+                end
+            elseif (in_alliance[p.name:lower()]) then
+                imgui.TextColored(COLOR_GREEN, p.name);
+            elseif (st.invited[p.name]) then
+                imgui.TextColored(COLOR_GOLD, p.name .. ' (invited)');
+            else
+                imgui.Text(p.name);
+            end
+            if (alliance) then
+                imgui.TableNextColumn();
+                -- Click to cycle the party number.
+                if (imgui.SmallButton(('P%d##party'):fmt(p.party))) then
+                    p.party = (p.party % ev.parties) + 1;
+                    if (p.party == 1) then p.leader = false; end
+                    save();
+                end
+                imgui.TableNextColumn();
+                if (p.party > 1) then
+                    local lead = { p.leader };
+                    if (imgui.Checkbox('##lead', lead)) then
+                        -- Only one leader per party.
+                        for _, o in ipairs(ev.players) do
+                            if (o.party == p.party) then o.leader = false; end
+                        end
+                        p.leader = lead[1];
+                        save();
+                    end
+                else
+                    imgui.TextColored(COLOR_GREY, 'you');
+                end
+            end
+            imgui.TableNextColumn();
+            imgui.Text(tostring(p.points));
+            imgui.TableNextColumn();
+            -- Buttons, in order: Invite  Leave  Make  Lead  Remove
+            local in_group = in_alliance[p.name:lower()] == true;
+            local is_me    = self_name() == p.name;
+            local by_lead  = alliance and p.party > 1 and not p.leader;
+            if (in_group or bl ~= nil) then
+                -- Already in your party/alliance, or blacklisted: no invite.
+            elseif (by_lead) then
+                imgui.TextColored(COLOR_GREY, 'by lead');
+                if (imgui.IsItemHovered()) then
+                    imgui.SetTooltip(('Party %d leader invites this player.'):fmt(p.party));
+                end
+                imgui.SameLine();
+            else
+                if (imgui.Button('Invite')) then
+                    queue_player_command(ev, p, ('/pcmd add %s'):fmt(p.name), true);
+                end
+                if (imgui.IsItemHovered()) then
+                    imgui.SetTooltip('Invite to your party (/pcmd add).');
+                end
+                imgui.SameLine();
+            end
+            if (in_group and not is_me) then
+                if (imgui.Button('Leave')) then
+                    if (own_party_names()[p.name:lower()]) then
+                        queue_player_command(ev, p, ('/pcmd kick %s'):fmt(p.name), false);
+                        set_status(('Removing %s from your party.'):fmt(p.name));
+                    elseif (p.leader) then
+                        queue_player_command(ev, p, ('/acmd kick %s'):fmt(p.name), false);
+                        set_status(('Removing %s\'s party from the alliance.'):fmt(p.name));
+                    else
+                        set_status(('%s is in another alliance party. Only their party leader can remove them.'):fmt(p.name));
+                    end
+                end
+                if (imgui.IsItemHovered()) then
+                    imgui.SetTooltip('Remove from your party (/pcmd kick). For a party 2/3 leader, removes their party from the alliance (/acmd kick).');
+                end
+                imgui.SameLine();
+            end
+            if (alliance and p.leader and bl == nil) then
+                if (imgui.Button('Make')) then
+                    queue_player_command(ev, p, ('/acmd add %s'):fmt(p.name), true);
+                    set_status(('Inviting %s\'s party to form an alliance.'):fmt(p.name));
+                end
+                if (imgui.IsItemHovered()) then
+                    imgui.SetTooltip('Form an alliance with this leader\'s party (/acmd add). They must already lead a party.');
+                end
+                imgui.SameLine();
+            end
+            if (in_group and not is_me) then
+                local in_own = own_party_names()[p.name:lower()] == true;
+                if (in_own or p.leader) then
+                    if (imgui.Button('Lead')) then
+                        if (in_own) then
+                            queue_player_command(ev, p, ('/pcmd leader %s'):fmt(p.name), false);
+                            set_status(('Making %s the party leader.'):fmt(p.name));
+                        else
+                            queue_player_command(ev, p, ('/acmd leader %s'):fmt(p.name), false);
+                            set_status(('Making %s the alliance leader.'):fmt(p.name));
+                        end
+                    end
+                    if (imgui.IsItemHovered()) then
+                        imgui.SetTooltip(in_own and 'Pass party leader to this player (/pcmd leader). You must be the party leader.'
+                            or 'Pass alliance leader to this party leader (/acmd leader). You must be the alliance leader.');
+                    end
+                    imgui.SameLine();
+                end
+            end
+            if (confirm_button('Remove', 'rmpl' .. i)) then
+                remove_idx = i;
+            end
+            if (imgui.IsItemHovered()) then
+                imgui.SetTooltip('Remove from this event list.');
+            end
+            imgui.PopID();
+        end
+        imgui.EndTable();
+
+        if (remove_idx ~= nil) then
+            local p = table.remove(ev.players, remove_idx);
+            keep_removed(ev, p);
+            st.sel_inv[p.name] = nil;
+            st.sel_pts[p.name] = nil;
+            save();
+            set_status(('Removed %s.'):fmt(p.name));
+        end
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Event view: Points tab
+----------------------------------------------------------------------------------------------------
+local function change_points(ev, st, only_selected, sign)
+    local amount = st.amount[1] * sign;
+    local c = 0;
+    for _, p in ipairs(ev.players) do
+        if (not only_selected or sel_box(st.sel_pts, p.name)[1]) then
+            p.points = math.max(0, (tonumber(p.points) or 0) + amount);
+            c = c + 1;
+        end
+    end
+    if (c == 0) then
+        set_status('No players selected.');
+        return;
+    end
+    save();
+    set_status(('%s %d point(s) %s %d player(s).'):fmt(sign > 0 and 'Gave' or 'Took', st.amount[1], sign > 0 and 'to' or 'from', c));
+end
+
+local function draw_points_tab(ev, st)
+    imgui.Text('Amount:');
+    imgui.SameLine();
+    amount_box('amount', st.amount, 1, MAX_AMOUNT);
+
+    local nsel = 0;
+    for _, p in ipairs(ev.players) do
+        if (sel_box(st.sel_pts, p.name)[1]) then nsel = nsel + 1; end
+    end
+
+    if (imgui.Button(('Give to Selected (%d)'):fmt(nsel))) then
+        change_points(ev, st, true, 1);
+    end
+    imgui.SameLine();
+    if (imgui.Button('Give to All')) then
+        change_points(ev, st, false, 1);
+    end
+    imgui.SameLine();
+    if (imgui.Button(('Take from Selected (%d)'):fmt(nsel))) then
+        change_points(ev, st, true, -1);
+    end
+
+    if (imgui.Button('Select All##pts')) then
+        for _, p in ipairs(ev.players) do sel_box(st.sel_pts, p.name)[1] = true; end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Select None##pts')) then
+        for _, p in ipairs(ev.players) do sel_box(st.sel_pts, p.name)[1] = false; end
+    end
+    imgui.SameLine();
+    imgui.Checkbox('Sort by points', st.sort_pts);
+    imgui.SameLine();
+    if (confirm_button('Reset All Points', 'resetpts')) then
+        for _, p in ipairs(ev.players) do p.points = 0; end
+        save();
+        set_status('All points reset to 0.');
+    end
+
+    if (imgui.Button(('Share Selected (%d)'):fmt(nsel))) then
+        if (nsel == 0) then
+            set_status('Select the players to share first.');
+        else
+            share.req = true;
+        end
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Post the selected players and their points in Say, Tell, Party, Linkshell, Linkshell2, Yell or Shout.');
+    end
+    imgui.SameLine();
+    if (confirm_button(('Remove Selected (%d)'):fmt(nsel), 'rmsel_pts')) then
+        remove_players(ev, st, st.sel_pts);
+    end
+    imgui.SameLine();
+    if (confirm_button('Remove All', 'rmall_pts')) then
+        remove_players(ev, st, nil);
+    end
+    draw_share_popup(ev, st);
+
+    imgui.Separator();
+
+    -- Room at the bottom for the removed players list.
+    local removed_h = 0;
+    if (#ev.removed > 0) then
+        removed_h = imgui.GetFrameHeightWithSpacing() * (math.min(#ev.removed, 5) + 3);
+    end
+
+    if (#ev.players == 0) then
+        imgui.TextColored(COLOR_GREY, 'No players yet. Add them on the Players tab.');
+    end
+
+    -- Build the display order without changing the saved order.
+    local order = { };
+    for i = 1, #ev.players do order[i] = ev.players[i]; end
+    if (st.sort_pts[1]) then
+        table.sort(order, function (a, b)
+            if (a.points == b.points) then return a.name < b.name; end
+            return a.points > b.points;
+        end);
+    end
+
+    local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_ScrollY, ImGuiTableFlags_SizingStretchProp);
+    if (#ev.players > 0 and imgui.BeginTable('##points', 3, flags, { 0, -1 - removed_h })) then
+        imgui.TableSetupScrollFreeze(0, 1);
+        imgui.TableSetupColumn('##sel', ImGuiTableColumnFlags_WidthFixed, 24);
+        imgui.TableSetupColumn('Player', ImGuiTableColumnFlags_WidthStretch);
+        imgui.TableSetupColumn('Points', ImGuiTableColumnFlags_WidthFixed, 130);
+        imgui.TableHeadersRow();
+
+        for _, p in ipairs(order) do
+            imgui.PushID('pt_' .. p.name);
+            imgui.TableNextRow();
+            imgui.TableNextColumn();
+            imgui.Checkbox('##sel', sel_box(st.sel_pts, p.name));
+            imgui.TableNextColumn();
+            imgui.Text(p.name);
+            imgui.TableNextColumn();
+            -- Per player points, editable with -/+ or by typing.
+            local box = { tonumber(p.points) or 0 };
+            amount_box('pts', box, 0, MAX_AMOUNT);
+            if (box[1] ~= p.points) then
+                p.points = box[1];
+                save();
+            end
+            imgui.PopID();
+        end
+        imgui.EndTable();
+    end
+
+    -- Players removed from the event keep their points here.
+    if (#ev.removed > 0) then
+        imgui.Separator();
+        imgui.TextColored(COLOR_GOLD, ('Removed players (points kept): %d'):fmt(#ev.removed));
+        local rflags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_ScrollY, ImGuiTableFlags_SizingStretchProp);
+        if (imgui.BeginTable('##removed_pts', 3, rflags, { 0, -1 })) then
+            imgui.TableSetupColumn('Player', ImGuiTableColumnFlags_WidthStretch);
+            imgui.TableSetupColumn('Points', ImGuiTableColumnFlags_WidthFixed, 60);
+            imgui.TableSetupColumn('##act', ImGuiTableColumnFlags_WidthFixed, 140);
+            local forget = nil;
+            for i, r in ipairs(ev.removed) do
+                imgui.PushID('rm_' .. i);
+                imgui.TableNextRow();
+                imgui.TableNextColumn();
+                imgui.TextColored(COLOR_GREY, r.name);
+                imgui.TableNextColumn();
+                imgui.TextColored(COLOR_GREY, tostring(r.points));
+                imgui.TableNextColumn();
+                if (imgui.SmallButton('Add Back')) then
+                    add_player(ev, r.name);   -- restores the kept points
+                    imgui.PopID();
+                    break;
+                end
+                if (imgui.IsItemHovered()) then
+                    imgui.SetTooltip('Put this player back in the event with their points.');
+                end
+                imgui.SameLine();
+                if (confirm_button('Forget', 'forget' .. i)) then
+                    forget = i;
+                end
+                imgui.PopID();
+            end
+            imgui.EndTable();
+            if (forget ~= nil) then
+                local r = table.remove(ev.removed, forget);
+                save();
+                set_status(('Forgot %s and their %d point(s).'):fmt(r.name, r.points));
+            end
+        end
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Dbox Tracker (delivery box pickups, same packet logic as the dboxtracker addon)
+--
+-- Packet 0x004B GP_SERV_COMMAND_PBX_RESULT (delivery box results from the server)
+--  0x04 u8  Command     (0x01 Work, 0x06 Recv, 0x07 Confirm, 0x08 Accept, 0x09 Reject,
+--                        0x0A Get, 0x0B Clear, 0x0F Close)
+--  0x05 i8  BoxNo       (1 = incoming/delivery box, 2 = outgoing/send box)
+--  0x06 i8  PostWorkNo  (slot 0..7)
+--  0x0C i8  Result      (1 = success)
+--  0x14 c16 From        (sender name; filled when the box lists its items, blank on Get)
+--  0x30 u16 ItemNo
+--  0x38 u32 Stack       (quantity)
+-- Only reads packets the server already sends. Every item taken out is recorded; each
+-- event's tab shows only the items that event tracks (or everything if it tracks none).
+----------------------------------------------------------------------------------------------------
+local dbox_slots = { };   -- [slot] = { id, count, sender }
+local dbox_ui = {
+    track    = { '' },
+    man_from = { '' },
+    man_item = { '' },
+    man_cnt  = { 1 },
+    share    = nil,        -- { sender, name, count }
+    req      = false,
+};
+
+local function item_name(id)
+    if (id == 0xFFFF) then return 'Gil'; end
+    local ok, res = pcall(function ()
+        return AshitaCore:GetResourceManager():GetItemById(id);
+    end);
+    if (ok and res ~= nil and res.Name ~= nil and res.Name[1] ~= nil and res.Name[1] ~= '') then
+        return res.Name[1];
+    end
+    return ('Item #%d'):fmt(id);
+end
+
+-- The game's spelling of an item name, or nil when no item has that name.
+local function canonical_item(name)
+    local ok, res = pcall(function ()
+        local rm = AshitaCore:GetResourceManager();
+        return rm:GetItemByName(name, 0) or rm:GetItemByName(name, 2);
+    end);
+    if (ok and res ~= nil and res.Name ~= nil and res.Name[1] ~= nil and res.Name[1] ~= '') then
+        return res.Name[1];
+    end
+    return nil;
+end
+
+local function cstr(d, offset, len)
+    local str = d:sub(offset + 1, offset + len);
+    local z = str:find('\0', 1, true);
+    if (z ~= nil) then str = str:sub(1, z - 1); end
+    return str;
+end
+
+-- Adds delta (can be negative) to a sender's count of an item. Entries that reach 0 are removed.
+local function dbox_adjust(sender, name, delta)
+    sender = normalize_name(sender) or trim(sender);
+    if (sender == '') then sender = 'Unknown'; end
+    local key = trim(name):lower();
+    if (key == '' or delta == 0) then return; end
+    data.dbox = data.dbox or { senders = { } };
+    local senders = data.dbox.senders;
+    if (senders[sender] == nil) then
+        if (delta < 0) then return; end
+        senders[sender] = { };
+    end
+    local it = senders[sender][key];
+    if (it == nil) then
+        if (delta < 0) then return; end
+        it = { name = trim(name), count = 0 };
+        senders[sender][key] = it;
+    end
+    it.count = it.count + delta;
+    if (it.count <= 0) then senders[sender][key] = nil; end
+    if (next(senders[sender]) == nil) then senders[sender] = nil; end
+end
+
+local function dbox_record(sender, id, count)
+    if (count == nil or count < 1) then count = 1; end
+    local name = item_name(id);
+    dbox_adjust(sender, name, count);
+    save();
+    msg(('Delivery box: %s x%d from %s.'):fmt(name, count, sender ~= '' and sender or 'Unknown'));
+end
+
+local function dbox_packet(e)
+    local d = e.data_modified or e.data;
+    if (d == nil or #d < 0x14) then return; end
+    local cmd    = struct.unpack('B', d, 0x04 + 1);
+    local box    = struct.unpack('b', d, 0x05 + 1);
+    local slot   = struct.unpack('b', d, 0x06 + 1);
+    local result = struct.unpack('b', d, 0x0C + 1);
+
+    if (cmd == 0x0F) then
+        dbox_slots = { };
+        return;
+    end
+    -- Only the incoming (delivery) box matters; taking back your own unsent items is ignored.
+    if (box ~= 1 or result ~= 1 or slot < 0 or slot > 7) then return; end
+
+    local full   = #d >= 0x3C;
+    local sender = full and cstr(d, 0x14, 16) or '';
+    local id     = full and struct.unpack('H', d, 0x30 + 1) or 0;
+    local count  = full and struct.unpack('I', d, 0x38 + 1) or 0;
+
+    if (cmd == 0x0A) then
+        -- Item taken from the box. The server leaves the sender blank here, so use the cache.
+        local cached = dbox_slots[slot];
+        if (id == 0 and cached ~= nil) then id = cached.id; end
+        if (count == 0 and cached ~= nil) then count = cached.count; end
+        if (sender == '' and cached ~= nil and cached.id == id) then sender = cached.sender; end
+        dbox_slots[slot] = nil;
+        if (id ~= 0) then dbox_record(sender, id, count); end
+        return;
+    end
+    if (cmd == 0x09 or cmd == 0x0B) then
+        -- Returned to sender or discarded: not collected.
+        dbox_slots[slot] = nil;
+        return;
+    end
+    -- Any other successful incoming-box packet describes what sits in a slot.
+    if (full) then
+        if (id ~= 0 and sender ~= '') then
+            dbox_slots[slot] = { id = id, count = count, sender = sender };
+        elseif (cmd == 0x01 and id == 0) then
+            dbox_slots[slot] = nil;
+        end
+    end
+end
+
+-- Senders with the items this event tracks, split into event players and everyone else.
+local function dbox_lists(ev)
+    local members = { };
+    for _, p in ipairs(ev.players) do members[p.name:lower()] = true; end
+    local track_all = next(ev.tracked) == nil;
+    local inside, outside = { }, { };
+    for sender, items in pairs((data.dbox or { }).senders or { }) do
+        local list, total = { }, 0;
+        for key, it in pairs(items) do
+            if (track_all or ev.tracked[key] ~= nil) then
+                list[#list + 1] = { key = key, name = ev.tracked[key] or it.name, count = it.count };
+                total = total + it.count;
+            end
+        end
+        if (#list > 0) then
+            table.sort(list, function (a, b)
+                if (a.count ~= b.count) then return a.count > b.count; end
+                return a.name < b.name;
+            end);
+            local entry = { name = sender, items = list, total = total };
+            if (members[sender:lower()]) then inside[#inside + 1] = entry; else outside[#outside + 1] = entry; end
+        end
+    end
+    local function by_total(a, b)
+        if (a.total ~= b.total) then return a.total > b.total; end
+        return a.name < b.name;
+    end
+    table.sort(inside, by_total);
+    table.sort(outside, by_total);
+    return inside, outside;
+end
+
+local function draw_dbox_sender(s, grey)
+    local label = ('%s  (%d)##dbx_%s'):fmt(s.name, s.total, s.name);
+    if (not imgui.CollapsingHeader(label, ImGuiTreeNodeFlags_DefaultOpen)) then
+        return;
+    end
+    local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_SizingStretchProp);
+    if (imgui.BeginTable('##dbxt_' .. s.name, 3, flags)) then
+        imgui.TableSetupColumn('Item', ImGuiTableColumnFlags_WidthStretch);
+        imgui.TableSetupColumn('Count', ImGuiTableColumnFlags_WidthFixed, 50);
+        imgui.TableSetupColumn('Edit', ImGuiTableColumnFlags_WidthFixed, 110);
+        for _, it in ipairs(s.items) do
+            local id = ('##%s_%s'):fmt(s.name, it.key);
+            imgui.TableNextRow();
+            imgui.TableNextColumn();
+            if (grey) then imgui.TextColored(COLOR_GREY, it.name); else imgui.Text(it.name); end
+            imgui.TableNextColumn();
+            if (grey) then imgui.TextColored(COLOR_GREY, tostring(it.count)); else imgui.Text(tostring(it.count)); end
+            imgui.TableNextColumn();
+            if (imgui.SmallButton('-' .. id)) then dbox_adjust(s.name, it.key, -1); save(); end
+            if (imgui.IsItemHovered()) then imgui.SetTooltip('Subtract 1'); end
+            imgui.SameLine();
+            if (imgui.SmallButton('+' .. id)) then dbox_adjust(s.name, it.name, 1); save(); end
+            if (imgui.IsItemHovered()) then imgui.SetTooltip('Add 1'); end
+            imgui.SameLine();
+            if (imgui.SmallButton('>>' .. id)) then
+                dbox_ui.share = { sender = s.name, name = it.name, count = it.count };
+                dbox_ui.req = true;
+            end
+            if (imgui.IsItemHovered()) then imgui.SetTooltip('Share in chat'); end
+            imgui.SameLine();
+            if (imgui.SmallButton('x' .. id)) then
+                dbox_adjust(s.name, it.key, -it.count);
+                save();
+            end
+            if (imgui.IsItemHovered()) then imgui.SetTooltip('Delete this row'); end
+        end
+        imgui.EndTable();
+    end
+end
+
+local function draw_dbox_share_popup()
+    if (dbox_ui.req) then
+        imgui.OpenPopup('Share##et_dbox_share');
+        dbox_ui.req = false;
+    end
+    if (not imgui.BeginPopup('Share##et_dbox_share')) then
+        return;
+    end
+    local sh = dbox_ui.share;
+    if (sh ~= nil) then
+        local line = chat_safe(('Delivery box: %s x%d from %s'):fmt(sh.name, sh.count, sh.sender));
+        if (#line > MAX_CHAT_LINE) then line = line:sub(1, MAX_CHAT_LINE); end
+        imgui.Text(line);
+        imgui.Separator();
+        if (draw_share_channels()) then
+            if (send_lines({ line })) then imgui.CloseCurrentPopup(); end
+        end
+    end
+    imgui.EndPopup();
+end
+
+local function draw_dbox_tab(ev)
+    -- Items this event counts.
+    imgui.Text('Track item:');
+    imgui.SameLine();
+    imgui.PushItemWidth(180);
+    local enter = imgui.InputText('##dbx_track', dbox_ui.track, 64, ImGuiInputTextFlags_EnterReturnsTrue);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    if ((imgui.Button('Track') or enter) and trim(dbox_ui.track[1]) ~= '') then
+        local raw = trim(dbox_ui.track[1]);
+        local real = canonical_item(raw);
+        ev.tracked[raw:lower()] = real or raw;
+        dbox_ui.track[1] = '';
+        save();
+        set_status(real and ('Now tracking %s.'):fmt(real) or ('Now tracking %s (no item with that exact name was found, check the spelling).'):fmt(raw));
+    end
+    local tracked = { };
+    for key, name in pairs(ev.tracked) do tracked[#tracked + 1] = { key = key, name = name }; end
+    table.sort(tracked, function (a, b) return a.name < b.name; end);
+    if (#tracked == 0) then
+        imgui.TextColored(COLOR_GREY, 'Tracking every item. Add items above to only count those for this event.');
+    else
+        imgui.TextColored(COLOR_GREY, 'Tracking:');
+        for _, t in ipairs(tracked) do
+            imgui.SameLine();
+            if (imgui.SmallButton(('%s  x##untrack_%s'):fmt(t.name, t.key))) then
+                ev.tracked[t.key] = nil;
+                save();
+            end
+            if (imgui.IsItemHovered()) then imgui.SetTooltip('Stop tracking this item for this event (counts are kept).'); end
+        end
+    end
+
+    -- Manual entry.
+    if (imgui.CollapsingHeader('Manual entry##dbx_manual')) then
+        imgui.PushItemWidth(140);
+        imgui.InputText('Player##dbx_from', dbox_ui.man_from, 16);
+        imgui.SameLine();
+        imgui.InputText('Item##dbx_item', dbox_ui.man_item, 64);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        amount_box('dbx_cnt', dbox_ui.man_cnt, 1, MAX_AMOUNT);
+        local from = normalize_name(dbox_ui.man_from[1]);
+        local item = trim(dbox_ui.man_item[1]);
+        if (imgui.Button('Add##dbx_add')) then
+            if (from == nil or item == '') then
+                set_status('Enter a player name (letters only) and an item.');
+            else
+                dbox_adjust(from, canonical_item(item) or item, dbox_ui.man_cnt[1]);
+                save();
+                set_status(('Added %s x%d from %s.'):fmt(item, dbox_ui.man_cnt[1], from));
+            end
+        end
+        imgui.SameLine();
+        if (imgui.Button('Subtract##dbx_sub')) then
+            if (from ~= nil and item ~= '') then
+                dbox_adjust(from, item, -dbox_ui.man_cnt[1]);
+                save();
+            end
+        end
+    end
+    imgui.Separator();
+
+    local inside, outside = dbox_lists(ev);
+    local total = 0;
+    for _, s in ipairs(inside) do total = total + s.total; end
+    imgui.TextColored(COLOR_GOLD, ('Event players: %d item(s) from %d player(s)'):fmt(total, #inside));
+    if (imgui.BeginChild('##dbx_scroll', { 0, -1 })) then
+        if (#inside == 0) then
+            imgui.TextColored(COLOR_GREY, 'Nothing received from players in this event yet.');
+        end
+        for _, s in ipairs(inside) do draw_dbox_sender(s, false); end
+
+        -- Senders who are not in this event, in their own section at the bottom.
+        if (#outside > 0) then
+            imgui.Separator();
+            imgui.TextColored(COLOR_GREY, ('Not in this event: %d player(s)'):fmt(#outside));
+            for _, s in ipairs(outside) do draw_dbox_sender(s, true); end
+        end
+    end
+    imgui.EndChild();
+    draw_dbox_share_popup();
+end
+
+----------------------------------------------------------------------------------------------------
+-- Blacklist tab (one list shared by all events)
+--   Blacklisted players cannot be added to an event, are skipped by Invite All/Selected and the
+--   random pick, start unchecked in a capture, and show in red if they are already on a list.
+----------------------------------------------------------------------------------------------------
+local bl_ui = {
+    name   = { '' },
+    reason = { '' },
+    filter = { '' },
+};
+
+local function blacklist_add(raw, reason)
+    local name = normalize_name(raw);
+    if (name == nil) then
+        set_status(('"%s" is not a valid name (3-15 letters).'):fmt(trim(raw)));
+        return false;
+    end
+    data.blacklist = data.blacklist or { };
+    local key = name:lower();
+    if (data.blacklist[key] ~= nil) then
+        data.blacklist[key].reason = trim(reason);
+        set_status(('Updated the reason for %s.'):fmt(name));
+    else
+        data.blacklist[key] = { name = name, reason = trim(reason), added = os.date('%Y-%m-%d') };
+        set_status(('Blacklisted %s.'):fmt(name));
+    end
+    save();
+    return true;
+end
+
+local function draw_blacklist_tab(ev, st)
+    imgui.Text('Name:');
+    imgui.SameLine();
+    imgui.PushItemWidth(130);
+    imgui.InputText('##bl_name', bl_ui.name, MAX_NAME_LEN + 1);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    imgui.Text('Reason:');
+    imgui.SameLine();
+    imgui.PushItemWidth(200);
+    local enter = imgui.InputText('##bl_reason', bl_ui.reason, 100, ImGuiInputTextFlags_EnterReturnsTrue);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    if (imgui.Button('Blacklist') or enter) then
+        if (blacklist_add(bl_ui.name[1], bl_ui.reason[1])) then
+            bl_ui.name[1] = '';
+            bl_ui.reason[1] = '';
+        end
+    end
+    imgui.SameLine();
+    if (imgui.Button('Add Target##bl')) then
+        local n = target_player_name();
+        if (n == nil) then
+            set_status('Target a player first.');
+        else
+            blacklist_add(n, bl_ui.reason[1]);
+        end
+    end
+
+    -- Blacklist the players checked on the Players tab.
+    local nsel = count_selected(ev, st.sel_inv);
+    if (imgui.Button(('Blacklist Selected Players (%d)'):fmt(nsel))) then
+        local c = 0;
+        for _, p in ipairs(ev.players) do
+            if (sel_box(st.sel_inv, p.name)[1] and blacklisted(p.name) == nil) then
+                data.blacklist[p.name:lower()] = { name = p.name, reason = trim(bl_ui.reason[1]), added = os.date('%Y-%m-%d') };
+                c = c + 1;
+            end
+        end
+        save();
+        set_status(('Blacklisted %d player(s). They stay on the event list in red until you remove them.'):fmt(c));
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Uses the checkboxes on the Players tab and the reason typed above.');
+    end
+    imgui.Separator();
+
+    local list = { };
+    local f = trim(bl_ui.filter[1]):lower();
+    for _, b in pairs(data.blacklist or { }) do
+        if (f == '' or b.name:lower():find(f, 1, true) or (b.reason or ''):lower():find(f, 1, true)) then
+            list[#list + 1] = b;
+        end
+    end
+    table.sort(list, function (a, b) return a.name < b.name; end);
+
+    local total = 0;
+    for _ in pairs(data.blacklist or { }) do total = total + 1; end
+    imgui.TextColored(COLOR_GOLD, ('Blacklisted players: %d'):fmt(total));
+    imgui.SameLine();
+    imgui.PushItemWidth(160);
+    imgui.InputText('Filter##bl_filter', bl_ui.filter, 32);
+    imgui.PopItemWidth();
+
+    if (#list == 0) then
+        imgui.TextColored(COLOR_GREY, total == 0 and 'Nobody is blacklisted.' or 'No matches.');
+        return;
+    end
+
+    local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_ScrollY, ImGuiTableFlags_SizingStretchProp);
+    if (imgui.BeginTable('##blacklist', 4, flags, { 0, -1 })) then
+        imgui.TableSetupScrollFreeze(0, 1);
+        imgui.TableSetupColumn('Player', ImGuiTableColumnFlags_WidthFixed, 120);
+        imgui.TableSetupColumn('Reason', ImGuiTableColumnFlags_WidthStretch);
+        imgui.TableSetupColumn('Added', ImGuiTableColumnFlags_WidthFixed, 80);
+        imgui.TableSetupColumn('##act', ImGuiTableColumnFlags_WidthFixed, 110);
+        imgui.TableHeadersRow();
+        local unlist = nil;
+        for i, b in ipairs(list) do
+            imgui.PushID('bl_' .. b.name);
+            imgui.TableNextRow();
+            imgui.TableNextColumn();
+            imgui.TextColored(COLOR_RED, b.name);
+            imgui.TableNextColumn();
+            local r = { b.reason or '' };
+            imgui.PushItemWidth(-1);
+            if (imgui.InputText('##reason', r, 100)) then
+                b.reason = r[1];
+                save();
+            end
+            imgui.PopItemWidth();
+            imgui.TableNextColumn();
+            imgui.TextColored(COLOR_GREY, b.added or '');
+            imgui.TableNextColumn();
+            if (confirm_button('Un-blacklist', 'unbl_' .. b.name)) then
+                unlist = b;
+            end
+            imgui.PopID();
+        end
+        imgui.EndTable();
+        if (unlist ~= nil) then
+            data.blacklist[unlist.name:lower()] = nil;
+            save();
+            set_status(('%s is no longer blacklisted.'):fmt(unlist.name));
+        end
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Event view
+----------------------------------------------------------------------------------------------------
+local function draw_event_view()
+    local ev = data.events[ui.current];
+    if (ev == nil) then
+        ui.current = nil;
+        return;
+    end
+    fix_event(ev);
+    local st = get_state(ev);
+
+    if (imgui.Button('< Back')) then
+        ui.current = nil;
+        return;
+    end
+    imgui.SameLine();
+    imgui.TextColored(COLOR_GOLD, ev.name);
+    imgui.SameLine();
+    imgui.TextColored(COLOR_GREY, ('(%d players)'):fmt(#ev.players));
+    imgui.SameLine();
+    if (imgui.Button('Upload to Discord')) then
+        upload_event(ev);
+    end
+
+    if (imgui.BeginTabBar('##event_tabs', ImGuiTabBarFlags_None)) then
+        if (imgui.BeginTabItem('Players')) then
+            draw_players_tab(ev, st);
+            imgui.EndTabItem();
+        end
+        if (imgui.BeginTabItem('Points')) then
+            draw_points_tab(ev, st);
+            imgui.EndTabItem();
+        end
+        if (imgui.BeginTabItem('Dbox Tracker')) then
+            draw_dbox_tab(ev);
+            imgui.EndTabItem();
+        end
+        if (imgui.BeginTabItem('Blacklist')) then
+            draw_blacklist_tab(ev, st);
+            imgui.EndTabItem();
+        end
+        imgui.EndTabBar();
+    end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Events
+----------------------------------------------------------------------------------------------------
+-- Server message 0x009 (standard message). The inviter gets one of these when an invite
+-- fails or is declined. It does not say who declined, so the oldest unanswered invite is used.
+--   0x0A u16 MesNo: 11 invitation declined, 12 is a party member, 23 cannot invite,
+--                   33 person is away, 182 already in an alliance, 225 blocking invites,
+--                   236 cannot invite (level sync)
+local INVITE_FAIL = {
+    [11]  = 'Invite to %s was declined.',
+    [12]  = '%s is already a party member.',
+    [23]  = 'Could not invite %s right now.',
+    [33]  = '%s is away and could not be invited.',
+    [182] = '%s is already in an alliance.',
+    [225] = '%s is blocking invites.',
+    [236] = 'Could not invite %s (level sync).',
+};
+
+ashita.events.register('packet_in', 'eventtracker_packet_in', function (e)
+    if (e.id == 0x004B) then
+        dbox_packet(e);
+        return;
+    end
+    if (e.id ~= 0x0009 or #invite.pending == 0) then
+        return;
+    end
+    local data_in = e.data;
+    if (data_in == nil or #data_in < 0x0C) then
+        return;
+    end
+    local mes = struct.unpack('H', data_in, 0x0A + 1);
+    if (INVITE_FAIL[mes] ~= nil) then
+        invite_answered(INVITE_FAIL[mes]);
+    end
+end);
+
+settings.register('settings', 'eventtracker_settings_update', function (s)
+    if (s ~= nil) then
+        data = s;
+        ui.current = nil;
+        ui.webhook[1] = data.webhook or '';
+    end
+end);
+
+ashita.events.register('d3d_present', 'eventtracker_present', function ()
+    process_invites();
+    poll_capture(ui.current and data.events[ui.current] or nil);
+
+    if (not ui.is_open[1] or capture.hidden) then
+        return;
+    end
+
+    imgui.SetNextWindowSize({ 580, 520 }, ImGuiCond_FirstUseEver);
+    imgui.SetNextWindowSizeConstraints({ 480, 260 }, { 1600, 1600 });
+    if (imgui.Begin('Event Tracker', ui.is_open, ImGuiWindowFlags_NoCollapse)) then
+        -- Status line on top so the tables below can fill the rest of the window.
+        if (#ui.status > 0 and (os.clock() - ui.status_time) < 6.0) then
+            imgui.TextColored(COLOR_RED, ui.status);
+        else
+            imgui.TextColored(COLOR_GREY, ui.current == nil and 'Click an event to open it.' or ' ');
+        end
+
+        if (ui.current == nil) then
+            draw_event_list();
+        else
+            draw_event_view();
+        end
+    end
+    imgui.End();
+end);
+
+ashita.events.register('command', 'eventtracker_command', function (e)
+    local args = e.command:args();
+    if (#args == 0 or not args[1]:any('/et', '/eventtracker')) then
+        return;
+    end
+    e.blocked = true;
+
+    if (#args == 1) then
+        ui.is_open[1] = not ui.is_open[1];
+        return;
+    end
+
+    local sub = args[2]:lower();
+    if (sub == 'show') then
+        ui.is_open[1] = true;
+    elseif (sub == 'hide') then
+        ui.is_open[1] = false;
+    elseif (sub == 'delay' and #args >= 3) then
+        local d = tonumber(args[3]);
+        if (d == nil or d < 0.5 or d > 30) then
+            msg('Delay must be a number from 0.5 to 30.');
+            return;
+        end
+        data.invite_delay = d;
+        save();
+        msg(('Invite delay set to %.1f seconds.'):fmt(d));
+    elseif (sub == 'upload') then
+        local ev = ui.current and data.events[ui.current];
+        if (ev == nil) then
+            msg('Open an event first, then run /et upload.');
+            return;
+        end
+        fix_event(ev);
+        upload_event(ev);
+        msg(ui.status);
+    else
+        msg('/et - toggle window | /et show | /et hide | /et delay <seconds> | /et upload');
+    end
+end);
+
+ashita.events.register('unload', 'eventtracker_unload', function ()
+    save();
+end);

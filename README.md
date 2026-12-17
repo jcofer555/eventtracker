@@ -1,0 +1,111 @@
+# EventTracker (Ashita v4 addon for HorizonXI)
+
+## Install
+1. Copy the `eventtracker` folder (both `eventtracker.lua` and `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
+   `HorizonXI\Game\addons\eventtracker\eventtracker.lua`.
+2. In game: `/addon load eventtracker`
+3. To load it every time, add `/addon load eventtracker` to
+   `HorizonXI\Game\scripts\default.txt`.
+
+## Commands
+| Command | What it does |
+|---|---|
+| `/et` | Toggle the window (it starts hidden when the addon loads) |
+| `/et show` / `/et hide` | Show or hide the window |
+| `/et delay <seconds>` | Delay between queued invites (0.5 to 30, default 2) |
+| `/et upload` | Upload the open event to Discord |
+
+## Main window
+- Type an event name (for example `Waking The Beast`) and press **Add Event** or Enter.
+- Click an event name to open it. The event view replaces the list in the same window; **< Back** returns.
+- **Remove** asks "Sure?" and needs a second click within 3 seconds.
+
+## Players tab
+- **Add Player**: type a name and press Add Player (or Enter).
+- **Search Online for "name"** runs the game's `/sea all <name>`, which covers every online player.
+  The game shows those results in its own Search menu (addons can't read that menu), so add the name you want
+  from there by typing it and pressing **Add Player**. The button shows once you type a name.
+- **Capture Search Results** (screen reading): run `/sea all ...` so the game's Search Results window is on
+  screen, then press this button. The addon hides itself for a moment, `seacapture.ps1` screenshots the game
+  window and reads it with the OCR built into Windows 10/11, and the names show up as a checklist.
+  Players already in the event start unchecked. Fix any misread name in its box, then press **Add Checked**.
+  Each capture replaces the checklist with what is in the Search Results now. Rows are found by their
+  `[JOB/SUB]` column, so chat and other windows are ignored. Typing part of the name first (for example `matt`)
+  lets the addon fix look-alike letters the OCR gets wrong (Nattssj -> Mattssj).
+  It only reads the screen (no game memory or network). If something fails, the reason shows in the status
+  line, and `addons\eventtracker\capture\lines.txt` holds everything OCR read, for troubleshooting.
+  Needs Windows PowerShell (built in) and an English language pack (normally already installed).
+- **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
+- **Add Target** (your current player target), **Add Party** (everyone in your party/alliance).
+- Each row has a checkbox and action buttons, in this order:
+  - **Invite**: invite to your party (`/pcmd add`). Hidden once they are in your party/alliance.
+    Party 2/3 members who are not leaders show "by lead" instead.
+  - **Leave**: only for people in your party/alliance. Removes them from your party (`/pcmd kick`); for a
+    party 2/3 leader it removes their party from the alliance (`/acmd kick`).
+  - **Make**: only on players marked as leader. Forms an alliance with their party (`/acmd add`).
+  - **Lead**: for someone in your party, passes party leader to them (`/pcmd leader`). For a party 2/3
+    leader in your alliance, passes alliance leader to them (`/acmd leader`).
+  - **Remove**: removes them from this event list.
+- **Invite Selected (n)** invites the checked players, **Invite All** invites everyone.
+- **Random [- N +] Pick** randomly checks N players who are not in your party/alliance and not invited yet.
+- Invites are sent one at a time using the delay above. Players already in your party/alliance are skipped.
+- Green name = in your party/alliance. Gold "(invited)" = invite sent and not answered yet. The mark clears by itself when they join, decline
+  (or the invite fails), or after 90 seconds. **Reset Invited** clears all marks.
+
+### Alliances (2 or 3 parties)
+- Set **Parties [- N +]** to 2 or 3. New columns appear: **Party** (click P1/P2/P3 to cycle) and **Lead**.
+- Party 1 is your party and counts you as one of its 6. Tick **Lead** for one player in party 2 and 3.
+- **Auto Split** fills party 1, then 2, then 3 in list order and makes the first player of party 2/3 the leader.
+- **Move selected to Party N** moves the checked players.
+- The party line shows live counts from the game plus your plan, e.g. `P1: 1/6 (planned 4)`.
+- Invites: party 1 players get `/pcmd add`. Party 2/3 leaders get `/acmd add`, which brings their party into
+  your alliance. Other party 2/3 members show "by lead", because only their leader can invite them.
+- **Tell Leaders** sends each party 2/3 leader a `/tell` listing who they should invite.
+
+## Points tab
+- **Amount [- N +]**: use the buttons, or click the number and type one.
+- **Give to Selected**, **Give to All**, **Take from Selected** (points never drop below 0).
+- Every player row also has its own **- / number / +** box to fix one player's total.
+- **Share Selected (n)** opens a popup to post the selected players and their points in Say, Tell (enter a
+  name), Party, Linkshell, Linkshell2, Yell or Shout, highest points first, e.g.
+  `Waking The Beast points: Bob 12, Carl 9`. HorizonXI cuts chat and tells off after 128 bytes, so each line is kept to
+  120 characters (after the /p or /t Name part). Longer lists are split into numbered lines like (1/3), sent a
+  couple of seconds apart.
+- **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
+- Removing a player (any remove button) keeps their points. They are listed at the bottom under
+  **Removed players (points kept)**. **Add Back** puts them back in the event with their points (adding the same
+  name again does this too). **Forget** deletes them and their points.
+- **Sort by points** changes the display order only. **Reset All Points** needs a confirm click.
+
+## Dbox Tracker tab
+Counts items you take out of your delivery box, by who sent them (same packet reading as dboxtracker:
+it only reads what the server sends, never sends anything).
+- Every pickup is recorded once for your character and shared by all events. Each event's tab shows:
+  - **Event players** first: senders who are on this event's player list.
+  - **Not in this event** in its own greyed section at the bottom: everyone else.
+- **Track item**: type an item name and press Track to only count those items for this event.
+  With nothing tracked, every item shows. Click an item's `x` chip to stop tracking it (counts are kept).
+- Each row has `-` `+` `>>` (share in Say/Tell/Party/Linkshell/Linkshell2/Yell/Shout) and `x` (delete the row).
+- **Manual entry** adds or subtracts counts by hand.
+
+## Blacklist tab
+One blacklist shared by every event (saved per character).
+- Type a **Name** and optional **Reason** and press **Blacklist**, or use **Add Target**, or
+  **Blacklist Selected Players** (the ones checked on the Players tab).
+- Blacklisted players cannot be added to an event (typed, Add Party, or capture), are skipped by
+  Invite Selected / Invite All / the random pick, and start unchecked with a red **BL** in a capture.
+- Anyone already on an event list who gets blacklisted shows in red with "(blacklisted)" and has no Invite or
+  Make button. Remove them from the event yourself if you want them gone.
+- The list can be filtered, reasons can be edited in place, and **Un-blacklist** (click, then "Sure?") removes someone.
+
+## Discord upload
+1. In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.
+2. In the addon's main screen open **Discord**, paste the URL and press **Save URL**.
+3. Open an event and press **Upload to Discord** (or type `/et upload`). It posts the players ranked by points,
+   with their party when you use an alliance. Long lists are split into several messages.
+- The upload uses the HTTPS library bundled with Ashita, and falls back to Windows `curl.exe` if that is missing.
+  The game pauses for a moment while it uploads.
+
+## Where data is saved
+`HorizonXI\Game\config\addons\eventtracker\<Character>_<id>\settings.lua`
+Events are saved per character.
