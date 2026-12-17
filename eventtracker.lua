@@ -62,6 +62,10 @@ local ui = {
 -- Per event runtime state, keyed by the event table itself.
 local event_state = setmetatable({ }, { __mode = 'k' });
 
+-- Chat lines are sent at least this many seconds apart (or the invite delay, if longer),
+-- because FFXI drops chat messages that are sent too quickly one after another.
+local CHAT_DELAY = 2.0;
+
 local invite = {
     queue = { },   -- { cmd = '/pcmd add Name', name = 'Name' }
     next  = 0,
@@ -435,7 +439,13 @@ local function process_invites()
     if (item.name ~= '' and (item.cmd:find('^/pcmd add') or item.cmd:find('^/acmd add'))) then
         table.insert(invite.pending, { name = item.name, time = now });
     end
-    invite.next = now + math.max(0.5, tonumber(data.invite_delay) or 2.0);
+    local delay = math.max(0.5, tonumber(data.invite_delay) or 2.0);
+    -- Chat lines wait at least CHAT_DELAY before the next queued command, so a second
+    -- channel's message (or the next line) is not dropped by the game.
+    if (item.chat or (invite.queue[1] ~= nil and invite.queue[1].chat)) then
+        delay = math.max(delay, CHAT_DELAY);
+    end
+    invite.next = now + delay;
 end
 
 -- Queues one command for one player (used by the row buttons).
@@ -465,12 +475,12 @@ local function tell_leaders(ev)
             local parts = { };
             for _, m in ipairs(members) do
                 if (#line + #table.concat(parts, ', ') + #m > 100) then
-                    table.insert(invite.queue, { cmd = ('/tell %s %s%s'):fmt(leader, line, table.concat(parts, ', ')), name = '' });
+                    table.insert(invite.queue, { cmd = ('/tell %s %s%s'):fmt(leader, line, table.concat(parts, ', ')), name = '', chat = true });
                     parts = { };
                 end
                 parts[#parts + 1] = m;
             end
-            table.insert(invite.queue, { cmd = ('/tell %s %s%s'):fmt(leader, line, table.concat(parts, ', ')), name = '' });
+            table.insert(invite.queue, { cmd = ('/tell %s %s%s'):fmt(leader, line, table.concat(parts, ', ')), name = '', chat = true });
             sent = sent + 1;
         end
     end
@@ -1083,10 +1093,18 @@ local SHARE_MODES = {
 local MAX_CHAT_LINE = 120;
 
 local share = {
-    req  = false,
-    mode = { 0 },
-    tell = { '' },
+    req   = false,
+    modes = { { true } },   -- one checkbox per channel in SHARE_MODES, Say picked by default
+    tell  = { '' },
 };
+for i = 2, #SHARE_MODES do share.modes[i] = { false }; end
+
+local function tell_picked()
+    for i, m in ipairs(SHARE_MODES) do
+        if (m.label == 'Tell' and share.modes[i][1]) then return true; end
+    end
+    return false;
+end
 
 local function chat_safe(text)
     return (tostring(text):gsub('%c', ''));
@@ -1126,27 +1144,40 @@ local function share_lines(ev, st)
     return lines;
 end
 
--- Sends chat lines in the channel picked in the share popup.
+-- Sends chat lines in every channel checked in the share popup.
 local function send_lines(lines)
-    local mode = SHARE_MODES[share.mode[1] + 1];
     if (#lines == 0) then
         set_status('Nothing to share.');
         return false;
     end
-    local prefix = mode.cmd;
-    if (mode.label == 'Tell') then
-        local who = trim(share.tell[1]);
-        if (not who:match('^%a+$') or #who < 3 or #who > 15) then
-            set_status('Enter the name of the player to send the tell to (letters only).');
-            return false;
+    local prefixes, labels = { }, { };
+    for i, m in ipairs(SHARE_MODES) do
+        if (share.modes[i][1]) then
+            local prefix = m.cmd;
+            if (m.label == 'Tell') then
+                local who = trim(share.tell[1]);
+                if (not who:match('^%a+$') or #who < 3 or #who > 15) then
+                    set_status('Enter the name of the player to send the tell to (letters only).');
+                    return false;
+                end
+                prefix = ('%s %s'):fmt(m.cmd, who);
+            end
+            prefixes[#prefixes + 1] = prefix;
+            labels[#labels + 1] = m.label;
         end
-        prefix = ('%s %s'):fmt(mode.cmd, who);
     end
-    -- Sent through the same queue as invites, so several lines go out with the invite delay.
-    for _, l in ipairs(lines) do
-        table.insert(invite.queue, { cmd = ('%s %s'):fmt(prefix, l), name = '' });
+    if (#prefixes == 0) then
+        set_status('Pick at least one channel to share in.');
+        return false;
     end
-    set_status(('Sharing %d line(s) in %s.'):fmt(#lines, mode.label));
+    -- Sent through the same queue as invites, one line at a time with a delay in between,
+    -- so every line reaches every channel.
+    for _, prefix in ipairs(prefixes) do
+        for _, l in ipairs(lines) do
+            table.insert(invite.queue, { cmd = ('%s %s'):fmt(prefix, l), name = '', chat = true });
+        end
+    end
+    set_status(('Sharing %d line(s) in %s.'):fmt(#lines, table.concat(labels, ', ')));
     return true;
 end
 
@@ -1161,12 +1192,11 @@ end
 
 -- Channel picker used by both share popups. Returns true when Send was pressed.
 local function draw_share_channels()
+    imgui.Text('Send to (pick one or more):');
     for i, m in ipairs(SHARE_MODES) do
-        if (imgui.RadioButton(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.mode[1] == i - 1)) then
-            share.mode[1] = i - 1;
-        end
+        imgui.Checkbox(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.modes[i]);
     end
-    if (SHARE_MODES[share.mode[1] + 1].label == 'Tell') then
+    if (tell_picked()) then
         imgui.PushItemWidth(150);
         imgui.InputText('Player name##share_tell', share.tell, 16);
         imgui.PopItemWidth();
@@ -1194,12 +1224,11 @@ local function draw_share_popup(ev, st)
         imgui.TextColored(COLOR_GREY, l);
     end
     imgui.Separator();
+    imgui.Text('Send to (pick one or more):');
     for i, m in ipairs(SHARE_MODES) do
-        if (imgui.RadioButton(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.mode[1] == i - 1)) then
-            share.mode[1] = i - 1;
-        end
+        imgui.Checkbox(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.modes[i]);
     end
-    if (SHARE_MODES[share.mode[1] + 1].label == 'Tell') then
+    if (tell_picked()) then
         imgui.PushItemWidth(150);
         imgui.InputText('Player name##share_tell', share.tell, 16);
         imgui.PopItemWidth();

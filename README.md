@@ -69,8 +69,10 @@
 - **Share Selected (n)** opens a popup to post the selected players and their points in Say, Tell (enter a
   name), Party, Linkshell, Linkshell2, Yell or Shout, highest points first, e.g.
   `Waking The Beast points: Bob 12, Carl 9`. HorizonXI cuts chat and tells off after 128 bytes, so each line is kept to
-  120 characters (after the /p or /t Name part). Longer lists are split into numbered lines like (1/3), sent a
-  couple of seconds apart.
+  120 characters (after the /p or /t Name part). Longer lists are split into numbered lines like (1/3).
+  You can tick several channels at once (for example Say and Tell). Every line goes out at least 2 seconds
+  after the one before it (or the invite delay, if that is longer), so no channel's message gets dropped.
+  The `>>` share on the Dbox Tracker tab works the same way.
 - **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
 - Removing a player (any remove button) keeps their points. They are listed at the bottom under
   **Removed players (points kept)**. **Add Back** puts them back in the event with their points (adding the same
