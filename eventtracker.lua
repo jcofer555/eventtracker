@@ -8,19 +8,21 @@
 *                 invite one, invite selected, invite all, random pick N players.
 *       Points  : give or take points from selected players or everyone,
 *                 with a -/+ amount box you can also click and type into.
-*   - Upload an event's player and points list to Discord through a webhook.
+*   - Post an event's points list and dbox list to Discord through a webhook, to a regular
+*     channel or a forum channel (one post per event, an existing post, or a new post each time).
+*     Optionally pins the posted messages with a Discord bot token.
 *
 * Commands:
 *   /et                 Toggle the window.
 *   /et show | hide     Show or hide the window.
 *   /et delay <sec>     Set the delay between queued invites (default 2).
-*   /et upload          Upload the open event to Discord.
+*   /et upload [points|dbox|all]  Post the open event to Discord (default: points).
 *   /et help            Show the command list.
 --]]
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.1';
+addon.version = '1.8';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -35,6 +37,8 @@ local settings = require('settings');
 local default_settings = T{
     invite_delay = 2.0,
     webhook      = '',
+    -- Discord: mode 'channel' or 'forum', bot token for pinning, optional forum tag id.
+    discord      = T{ mode = 'channel', bot_token = '', tag_id = '', pin = false, unpin_old = false },
     events       = T{ },
     -- Delivery box pickups, shared by all events: dbox.senders[sender][lower item name] = { name = 'Item', count = n }
     dbox         = T{ senders = T{ } },
@@ -53,6 +57,8 @@ local ui = {
     is_open     = { false },   -- starts hidden; /et shows it
     new_event   = { '' },
     webhook     = { data.webhook or '' },
+    bot_token   = { (data.discord or { }).bot_token or '' },
+    tag_id      = { (data.discord or { }).tag_id or '' },
     current     = nil,      -- index of the open event, nil = event list
     confirm     = { },      -- confirm-to-remove timers keyed by a string id
     status      = '',
@@ -699,8 +705,14 @@ local function draw_capture(ev)
 end
 
 ----------------------------------------------------------------------------------------------------
--- Discord upload
+-- Discord
+--   The webhook can point at a regular text channel or a forum channel.
+--   Forum posts: each event gets its own post by default (points and dbox updates are added to it),
+--   or posts go into an existing post, or every upload starts a new post.
+--   Pinning needs a bot token (a webhook cannot pin). The bot needs the Pin Messages permission.
 ----------------------------------------------------------------------------------------------------
+local DISCORD_API = 'https://discord.com/api/v10';
+
 local function valid_webhook(url)
     url = trim(url);
     return url:match('^https://discord%.com/api/webhooks/%d+/[%w_%-]+$') ~= nil
@@ -709,50 +721,133 @@ local function valid_webhook(url)
         or url:match('^https://canary%.discord%.com/api/webhooks/%d+/[%w_%-]+$') ~= nil;
 end
 
+-- Global Discord settings (older saves do not have them).
+local function discord_cfg()
+    local c = data.discord;
+    if (type(c) ~= 'table') then
+        c = { };
+        data.discord = c;
+    end
+    if (c.mode ~= 'forum') then c.mode = 'channel'; end
+    c.bot_token = tostring(c.bot_token or '');
+    c.tag_id    = tostring(c.tag_id or '');
+    c.pin       = (c.pin == true);
+    c.unpin_old = (c.unpin_old == true);
+    return c;
+end
+
+-- Per event Discord settings.
+--   post      : false = this event is never posted
+--   target    : 'event' (one post per event), 'existing' (a post you pick), 'new' (new post every upload)
+--   thread_id : the forum post (thread) the messages go to
+--   title     : forum post title (empty = event name)
+--   pins      : message ids pinned by the last upload, per kind ('points', 'dbox')
+local function event_discord(ev)
+    local d = ev.discord;
+    if (type(d) ~= 'table') then
+        d = { };
+        ev.discord = d;
+    end
+    d.post = (d.post ~= false);
+    if (d.target ~= 'existing' and d.target ~= 'new') then d.target = 'event'; end
+    d.thread_id = tostring(d.thread_id or '');
+    d.title     = tostring(d.title or '');
+    if (type(d.pins) ~= 'table') then d.pins = { }; end
+    return d;
+end
+
+-- Accepts a post id or a Discord link (https://discord.com/channels/<server>/<post>[/<message>]).
+local function parse_thread_id(text)
+    text = trim(text or '');
+    local id = text:match('/channels/%d+/(%d+)');
+    if (id == nil) then id = text:match('^(%d+)$'); end
+    return id;
+end
+
 local function json_string(s)
-    s = s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', ''):gsub('\t', ' ');
+    s = tostring(s):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', ''):gsub('\t', ' ');
     s = s:gsub('[%z\1-\31]', '');
     return '"' .. s .. '"';
 end
 
--- Builds the messages (each under Discord's 2000 character limit).
-local function build_discord_messages(ev)
-    local order = { };
-    for i = 1, #ev.players do order[i] = ev.players[i]; end
-    table.sort(order, function (a, b)
-        if (a.points == b.points) then return a.name < b.name; end
-        return a.points > b.points;
-    end);
-
-    local total = 0;
-    for _, p in ipairs(order) do total = total + p.points; end
-
-    local header = ('**%s** - %s - %d players, %d points total'):fmt(ev.name, os.date('%Y-%m-%d %H:%M'), #order, total);
-    local rows = { };
-    for i, p in ipairs(order) do
-        local party = (ev.parties > 1) and ('P%d%s'):fmt(p.party, p.leader and '*' or '') or '';
-        rows[#rows + 1] = ('%-4d %-16s %6d  %s'):fmt(i, p.name, p.points, party);
-    end
-    local title = ('%-4s %-16s %6s  %s'):fmt('#', 'Player', 'Points', ev.parties > 1 and 'Party' or '');
-
-    local messages = { };
-    local cur = header .. '\n```\n' .. title .. '\n';
-    for _, r in ipairs(rows) do
-        if (#cur + #r + 5 > 1900) then
-            messages[#messages + 1] = cur .. '```';
-            cur = '```\n' .. title .. '\n';
+-- Small JSON reader, enough for Discord's replies. Returns nil on bad input.
+local function json_decode(s)
+    if (type(s) ~= 'string') then return nil; end
+    local pos = 1;
+    local value;
+    local function ws() pos = s:find('[^ \t\r\n]', pos) or (#s + 1); end
+    local function str()
+        local out = { };
+        pos = pos + 1;
+        while (pos <= #s) do
+            local c = s:sub(pos, pos);
+            if (c == '"') then pos = pos + 1; return table.concat(out); end
+            if (c == '\\') then
+                local e = s:sub(pos + 1, pos + 1);
+                local map = { n = '\n', t = '\t', r = '\r', b = '\b', f = '\f' };
+                if (e == 'u') then
+                    local code = tonumber(s:sub(pos + 2, pos + 5), 16) or 63;
+                    out[#out + 1] = code < 128 and string.char(code) or '?';
+                    pos = pos + 6;
+                else
+                    out[#out + 1] = map[e] or e;
+                    pos = pos + 2;
+                end
+            else
+                out[#out + 1] = c;
+                pos = pos + 1;
+            end
         end
-        cur = cur .. r .. '\n';
+        error('unterminated string');
     end
-    if (#rows == 0) then
-        cur = cur .. '(no players)\n';
+    value = function ()
+        ws();
+        local c = s:sub(pos, pos);
+        if (c == '{') then
+            local t = { };
+            pos = pos + 1; ws();
+            if (s:sub(pos, pos) == '}') then pos = pos + 1; return t; end
+            while (true) do
+                ws();
+                if (s:sub(pos, pos) ~= '"') then error('key'); end
+                local k = str(); ws();
+                if (s:sub(pos, pos) ~= ':') then error('colon'); end
+                pos = pos + 1;
+                t[k] = value(); ws();
+                local d = s:sub(pos, pos); pos = pos + 1;
+                if (d == '}') then return t; end
+                if (d ~= ',') then error('object'); end
+            end
+        elseif (c == '[') then
+            local t = { };
+            pos = pos + 1; ws();
+            if (s:sub(pos, pos) == ']') then pos = pos + 1; return t; end
+            while (true) do
+                t[#t + 1] = value(); ws();
+                local d = s:sub(pos, pos); pos = pos + 1;
+                if (d == ']') then return t; end
+                if (d ~= ',') then error('array'); end
+            end
+        elseif (c == '"') then
+            return str();
+        elseif (s:sub(pos, pos + 3) == 'true') then pos = pos + 4; return true;
+        elseif (s:sub(pos, pos + 4) == 'false') then pos = pos + 5; return false;
+        elseif (s:sub(pos, pos + 3) == 'null') then pos = pos + 4; return nil;
+        else
+            local num = s:match('^-?%d+%.?%d*[eE]?[-+]?%d*', pos);
+            if (num == nil or num == '') then error('value'); end
+            pos = pos + #num;
+            return tonumber(num);
+        end
     end
-    messages[#messages + 1] = cur .. '```';
-    return messages;
+    local ok, res = pcall(value);
+    return ok and res or nil;
 end
 
--- Tries LuaSec (bundled with newer Ashita), then falls back to Windows curl.exe.
-local function post_webhook(url, body)
+-- One HTTPS request. Tries LuaSec (bundled with newer Ashita), then falls back to Windows curl.exe.
+-- Returns the HTTP status code (0 when nothing could be sent) and the reply body.
+local function http_request(method, url, body, headers)
+    headers = headers or { };
     local ok_https, https = pcall(require, 'socket.ssl.https');
     if (not ok_https) then
         ok_https, https = pcall(require, 'ssl.https');
@@ -763,81 +858,299 @@ local function post_webhook(url, body)
     end
 
     if (ok_https and ok_ltn) then
+        local hdr = { };
+        for k, v in pairs(headers) do hdr[k] = v; end
+        hdr['Content-Length'] = tostring(body and #body or 0);
         local resp = { };
         local ok, r, code = pcall(https.request, {
             url     = url,
-            method  = 'POST',
-            headers = { ['Content-Type'] = 'application/json', ['Content-Length'] = tostring(#body) },
-            source  = ltn12.source.string(body),
+            method  = method,
+            headers = hdr,
+            source  = body and ltn12.source.string(body) or nil,
             sink    = ltn12.sink.table(resp),
         });
-        if (ok and r ~= nil) then
-            code = tonumber(code) or 0;
-            return code >= 200 and code < 300, ('HTTP %d'):fmt(code);
+        if (ok and r ~= nil and tonumber(code) ~= nil) then
+            return tonumber(code), table.concat(resp);
         end
     end
 
-    -- Fallback: curl.exe (included with Windows 10 and 11).
-    local file = ('%s\\discord_upload.json'):fmt(addon.path or '.');
-    local f = io.open(file, 'wb');
+    -- Fallback: curl.exe (included with Windows 10 and 11). Headers go through a file so the
+    -- bot token is not on the command line.
+    local base = ('%s\\discord_'):fmt(addon.path or '.');
+    local f_hdr, f_body, f_out = base .. 'headers.txt', base .. 'upload.json', base .. 'reply.json';
+    local f = io.open(f_hdr, 'wb');
     if (f == nil) then
-        return false, 'could not write the temp file';
+        return 0, 'could not write a temp file in the addon folder';
     end
-    f:write(body);
+    for k, v in pairs(headers) do f:write(('%s: %s\n'):fmt(k, v)); end
     f:close();
-    local cmd = ('curl.exe -s -o NUL -w "%%{http_code}" -H "Content-Type: application/json" -X POST --data-binary "@%s" "%s"'):fmt(file, url);
-    local p = io.popen(cmd);
-    if (p == nil) then
-        os.remove(file);
-        return false, 'no HTTPS library and curl.exe could not run';
+    local data_arg = '-d ""';
+    if (body ~= nil) then
+        f = io.open(f_body, 'wb');
+        if (f == nil) then os.remove(f_hdr); return 0, 'could not write a temp file in the addon folder'; end
+        f:write(body);
+        f:close();
+        data_arg = ('--data-binary "@%s"'):fmt(f_body);
     end
-    local out = p:read('*a') or '';
-    p:close();
-    os.remove(file);
-    local code = tonumber(out:match('%d+')) or 0;
-    return code >= 200 and code < 300, ('HTTP %d (curl)'):fmt(code);
+    local cmd = ('curl.exe -s -X %s -H "@%s" %s -o "%s" -w "%%{http_code}" "%s"'):fmt(method, f_hdr, data_arg, f_out, url);
+    local p = io.popen(cmd);
+    local out = '';
+    if (p ~= nil) then
+        out = p:read('*a') or '';
+        p:close();
+    end
+    local reply = '';
+    f = io.open(f_out, 'rb');
+    if (f ~= nil) then
+        reply = f:read('*a') or '';
+        f:close();
+    end
+    os.remove(f_hdr); os.remove(f_body); os.remove(f_out);
+    if (p == nil) then
+        return 0, 'no HTTPS library and curl.exe could not run';
+    end
+    return tonumber(out:match('%d+')) or 0, reply;
 end
 
-local function upload_event(ev)
+-- Short reason for a failed Discord reply.
+local function discord_error(code, reply)
+    local j = json_decode(reply);
+    local text = ('HTTP %d'):fmt(code);
+    if (type(j) == 'table' and j.message ~= nil) then
+        text = ('%s: %s'):fmt(text, tostring(j.message));
+    elseif (code == 0 and reply ~= nil and reply ~= '') then
+        text = reply;
+    end
+    local hints = {
+        [10003]  = ' (the forum post was not found, it may have been deleted)',
+        [40067]  = ' (this forum requires a tag: set a Forum tag ID in the Discord settings)',
+        [220001] = ' (the webhook is for a forum channel: pick "Forum channel" in the Discord settings)',
+        [50013]  = ' (the bot is missing permissions: it needs View Channel and Pin Messages)',
+        [50001]  = ' (the bot cannot see that channel or post)',
+        [50083]  = ' (the post is archived)',
+    };
+    if (type(j) == 'table' and hints[tonumber(j.code) or 0] ~= nil) then
+        text = text .. hints[tonumber(j.code)];
+    elseif (code == 401) then
+        text = text .. ' (the bot token is wrong)';
+    end
+    return text, (type(j) == 'table' and tonumber(j.code)) or 0;
+end
+
+-- Bot API call for pin (PUT) and unpin (DELETE).
+local function bot_pin(method, channel_id, message_id)
+    local token = trim(discord_cfg().bot_token);
+    local code, reply = http_request(method, ('%s/channels/%s/messages/pins/%s'):fmt(DISCORD_API, channel_id, message_id), nil, {
+        ['Authorization'] = 'Bot ' .. token,
+        ['User-Agent']    = ('DiscordBot (https://github.com/jcofer555/eventtracker, %s)'):fmt(addon.version),
+    });
+    if (code >= 200 and code < 300) then
+        return true;
+    end
+    return false, (discord_error(code, reply));
+end
+
+-- Sends the messages of one upload. kind is 'points' or 'dbox' (each kind keeps its own pins).
+local function discord_send(ev, kind, messages, title_suffix)
+    local cfg = discord_cfg();
+    local d   = event_discord(ev);
     local url = trim(data.webhook);
     if (not valid_webhook(url)) then
         set_status('Set a Discord webhook URL first (Discord section on the main screen).');
-        return;
+        return false;
     end
-    local messages = build_discord_messages(ev);
-    for i, m in ipairs(messages) do
-        local body = ('{"username":"Event Tracker","content":%s}'):fmt(json_string(m));
-        local ok, info = post_webhook(url, body);
-        if (not ok) then
-            set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, info));
-            return;
+    if (not d.post) then
+        set_status(('Discord posting is turned off for "%s" (Discord button in the event, or the list on the main screen).'):fmt(ev.name));
+        return false;
+    end
+    local forum = (cfg.mode == 'forum');
+    if (forum and d.target == 'existing' and d.thread_id == '') then
+        set_status('Paste the forum post link or ID first (Discord button in the event).');
+        return false;
+    end
+
+    local title = trim(d.title) ~= '' and trim(d.title) or ev.name;
+    if (d.target == 'new') then
+        title = ('%s - %s'):fmt(title, os.date('%Y-%m-%d %H:%M'));
+    end
+    title = title:sub(1, 100);
+
+    local thread  = (forum and d.target ~= 'new') and d.thread_id or '';
+    local retried = false;
+    local posted  = { };   -- { channel_id, id }
+    local i = 1;
+    while (i <= #messages) do
+        local fields = { ('"username":"Event Tracker","content":%s'):fmt(json_string(messages[i])) };
+        local q = '?wait=true';
+        if (forum and thread == '') then
+            fields[#fields + 1] = '"thread_name":' .. json_string(title);
+            if (cfg.tag_id:match('^%d+$')) then
+                fields[#fields + 1] = ('"applied_tags":["%s"]'):fmt(cfg.tag_id);
+            end
+        elseif (forum) then
+            q = q .. '&thread_id=' .. thread;
+        end
+        local code, reply = http_request('POST', url .. q, '{' .. table.concat(fields, ',') .. '}', { ['Content-Type'] = 'application/json' });
+        if (code < 200 or code >= 300) then
+            local text, dcode = discord_error(code, reply);
+            -- The event's own post was deleted: start a new one once.
+            if (dcode == 10003 and forum and d.target == 'event' and i == 1 and not retried) then
+                retried = true;
+                d.thread_id = '';
+                d.pins = { };
+                thread = '';
+                save();
+            else
+                set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, text));
+                return false;
+            end
+        else
+            local m = json_decode(reply) or { };
+            if (m.id ~= nil and m.channel_id ~= nil) then
+                posted[#posted + 1] = { channel = tostring(m.channel_id), id = tostring(m.id) };
+                if (forum and thread == '') then
+                    -- The new post's id is the channel the message landed in.
+                    thread = tostring(m.channel_id);
+                    if (d.target == 'event') then
+                        d.thread_id = thread;
+                        d.pins = { };
+                        save();
+                    end
+                end
+            end
+            i = i + 1;
         end
     end
-    set_status(('Uploaded "%s" to Discord (%d message%s).'):fmt(ev.name, #messages, #messages == 1 and '' or 's'));
+
+    local text = ('Posted %s for "%s" to Discord (%d message%s).'):fmt(kind, ev.name, #messages, #messages == 1 and '' or 's');
+
+    -- Pinning (bot token only).
+    if (cfg.pin) then
+        if (trim(cfg.bot_token) == '') then
+            text = text .. ' Not pinned: no bot token set.';
+        elseif (#posted < #messages) then
+            text = text .. ' Not pinned: Discord did not return the message ids.';
+        else
+            local failed = nil;
+            for _, p in ipairs(posted) do
+                local ok, err = bot_pin('PUT', p.channel, p.id);
+                if (not ok) then failed = err; break; end
+            end
+            if (failed ~= nil) then
+                text = text .. ' Pin failed: ' .. failed;
+            else
+                text = text .. ' Pinned.';
+                -- A new post every upload leaves the older posts' pins alone.
+                if (cfg.unpin_old and d.target ~= 'new') then
+                    for _, old in ipairs(d.pins[kind] or { }) do
+                        bot_pin('DELETE', old.channel, old.id);
+                    end
+                end
+                d.pins[kind] = posted;
+                save();
+            end
+        end
+    end
+    set_status(text);
+    return true;
+end
+
+local function bot_token_ok(t)
+    -- Bot tokens are three dot separated base64 parts.
+    return trim(t):match('^[%w_%-]+%.[%w_%-]+%.[%w_%-]+$') ~= nil;
 end
 
 ----------------------------------------------------------------------------------------------------
 -- Main window: event list
 ----------------------------------------------------------------------------------------------------
 local function draw_discord_settings()
-    if (imgui.CollapsingHeader('Discord')) then
-        imgui.TextColored(COLOR_GREY, 'Discord channel > Edit Channel > Integrations > Webhooks > Copy Webhook URL');
-        imgui.PushItemWidth(-90);
-        imgui.InputText('##webhook', ui.webhook, 256, ImGuiInputTextFlags_Password);
-        imgui.PopItemWidth();
+    if (not imgui.CollapsingHeader('Discord')) then
+        return;
+    end
+    local cfg = discord_cfg();
+    imgui.TextColored(COLOR_GREY, 'Discord channel > Edit Channel > Integrations > Webhooks > Copy Webhook URL');
+    imgui.PushItemWidth(-90);
+    imgui.InputText('##webhook', ui.webhook, 256, ImGuiInputTextFlags_Password);
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    if (imgui.Button('Save URL')) then
+        local url = trim(ui.webhook[1]);
+        if (#url > 0 and not valid_webhook(url)) then
+            set_status('That does not look like a Discord webhook URL.');
+        else
+            data.webhook = url;
+            save();
+            set_status(#url > 0 and 'Webhook saved.' or 'Webhook cleared.');
+        end
+    end
+    imgui.TextColored(valid_webhook(data.webhook) and COLOR_GREEN or COLOR_GREY,
+        valid_webhook(data.webhook) and 'Webhook is set.' or 'No webhook set.');
+
+    imgui.Text('Webhook channel type:');
+    imgui.SameLine();
+    if (imgui.RadioButton('Regular channel##dc_mode', cfg.mode == 'channel')) then
+        cfg.mode = 'channel';
+        save();
+    end
+    imgui.SameLine();
+    if (imgui.RadioButton('Forum channel##dc_mode', cfg.mode == 'forum')) then
+        cfg.mode = 'forum';
+        save();
+    end
+    if (cfg.mode == 'forum') then
+        imgui.TextColored(COLOR_GREY, 'Each event gets its own forum post by default. Change it per event with the Discord button.');
+        imgui.Text('Forum tag ID (only if the forum requires a tag):');
         imgui.SameLine();
-        if (imgui.Button('Save URL')) then
-            local url = trim(ui.webhook[1]);
-            if (#url > 0 and not valid_webhook(url)) then
-                set_status('That does not look like a Discord webhook URL.');
-            else
-                data.webhook = url;
+        imgui.PushItemWidth(170);
+        if (imgui.InputText('##dc_tag', ui.tag_id, 32)) then
+            local t = trim(ui.tag_id[1]);
+            if (t == '' or t:match('^%d+$')) then
+                cfg.tag_id = t;
                 save();
-                set_status(#url > 0 and 'Webhook saved.' or 'Webhook cleared.');
             end
         end
-        imgui.TextColored(valid_webhook(data.webhook) and COLOR_GREEN or COLOR_GREY,
-            valid_webhook(data.webhook) and 'Webhook is set.' or 'No webhook set.');
+        imgui.PopItemWidth();
+        if (imgui.IsItemHovered()) then
+            imgui.SetTooltip('Developer Mode on, then right click the tag in the forum settings > Copy ID.');
+        end
+    end
+
+    imgui.Separator();
+    local pin = { cfg.pin };
+    if (imgui.Checkbox('Pin posted messages##dc_pin', pin)) then
+        cfg.pin = pin[1];
+        save();
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('A webhook cannot pin, so this uses a Discord bot.\nThe bot must be in the server with View Channel and Pin Messages.');
+    end
+    if (cfg.pin) then
+        imgui.SameLine();
+        local unpin = { cfg.unpin_old };
+        if (imgui.Checkbox('Unpin the previous update##dc_unpin', unpin)) then
+            cfg.unpin_old = unpin[1];
+            save();
+        end
+        if (imgui.IsItemHovered()) then
+            imgui.SetTooltip('Keeps only the newest points list and the newest dbox list pinned in each post.');
+        end
+        imgui.TextColored(COLOR_GREY, 'Bot token (discord.com/developers > your app > Bot > Reset Token):');
+        imgui.PushItemWidth(-90);
+        imgui.InputText('##dc_token', ui.bot_token, 128, ImGuiInputTextFlags_Password);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        if (imgui.Button('Save Token')) then
+            local t = trim(ui.bot_token[1]);
+            if (#t > 0 and not bot_token_ok(t)) then
+                set_status('That does not look like a bot token.');
+            else
+                cfg.bot_token = t;
+                save();
+                set_status(#t > 0 and 'Bot token saved.' or 'Bot token cleared.');
+            end
+        end
+        imgui.TextColored(bot_token_ok(cfg.bot_token) and COLOR_GREEN or COLOR_GREY,
+            bot_token_ok(cfg.bot_token) and 'Bot token is set.' or 'No bot token set: messages will post but not pin.');
     end
 end
 
@@ -877,10 +1190,11 @@ local function draw_event_list()
     end
 
     local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_BordersInnerH, ImGuiTableFlags_SizingStretchProp);
-    if (imgui.BeginTable('##events', 4, flags)) then
+    if (imgui.BeginTable('##events', 5, flags)) then
         imgui.TableSetupColumn('Event', ImGuiTableColumnFlags_WidthStretch);
         imgui.TableSetupColumn('Players', ImGuiTableColumnFlags_WidthFixed, 55);
         imgui.TableSetupColumn('Parties', ImGuiTableColumnFlags_WidthFixed, 55);
+        imgui.TableSetupColumn('Discord', ImGuiTableColumnFlags_WidthFixed, 55);
         imgui.TableSetupColumn('##remove', ImGuiTableColumnFlags_WidthFixed, 60);
         imgui.TableHeadersRow();
 
@@ -898,6 +1212,16 @@ local function draw_event_list()
             imgui.Text(tostring(#(ev.players or { })));
             imgui.TableNextColumn();
             imgui.Text(tostring(ev.parties or 1));
+            imgui.TableNextColumn();
+            local dc = event_discord(ev);
+            local post = { dc.post };
+            if (imgui.Checkbox('##dcpost' .. i, post)) then
+                dc.post = post[1];
+                save();
+            end
+            if (imgui.IsItemHovered()) then
+                imgui.SetTooltip('Checked = this event can be posted to Discord.');
+            end
             imgui.TableNextColumn();
             if (confirm_button('Remove', 'rmev' .. i)) then
                 remove_idx = i;
@@ -1673,6 +1997,9 @@ end
 -- event's tab shows only the items that event tracks (or everything if it tracks none).
 ----------------------------------------------------------------------------------------------------
 local dbox_slots = { };   -- [slot] = { id, count, sender }
+-- Defined with the Discord uploads further down.
+local upload_dbox;
+
 local dbox_ui = {
     track    = { '' },
     man_from = { '' },
@@ -1948,6 +2275,10 @@ local function draw_dbox_tab(ev)
     local total = 0;
     for _, s in ipairs(inside) do total = total + s.total; end
     imgui.TextColored(COLOR_GOLD, ('Event players: %d item(s) from %d player(s)'):fmt(total, #inside));
+    imgui.SameLine();
+    if (imgui.SmallButton('Post to Discord##dbx_post')) then
+        upload_dbox(ev);
+    end
     if (imgui.BeginChild('##dbx_scroll', { 0, -1 })) then
         if (#inside == 0) then
             imgui.TextColored(COLOR_GREY, 'Nothing received from players in this event yet.');
@@ -2104,6 +2435,186 @@ local function draw_blacklist_tab(ev, st)
 end
 
 ----------------------------------------------------------------------------------------------------
+-- Discord uploads (points list and dbox list) and the per event Discord settings popup
+----------------------------------------------------------------------------------------------------
+-- Splits a header and table rows into messages under Discord's 2000 character limit.
+local function split_messages(header, title, rows, empty)
+    local messages = { };
+    local cur = header .. '\n```\n' .. title .. '\n';
+    for _, r in ipairs(rows) do
+        if (#cur + #r + 5 > 1900) then
+            messages[#messages + 1] = cur .. '```';
+            cur = '```\n' .. title .. '\n';
+        end
+        cur = cur .. r .. '\n';
+    end
+    if (#rows == 0) then
+        cur = cur .. empty .. '\n';
+    end
+    messages[#messages + 1] = cur .. '```';
+    return messages;
+end
+
+local function build_points_messages(ev)
+    local order = { };
+    for i = 1, #ev.players do order[i] = ev.players[i]; end
+    table.sort(order, function (a, b)
+        if (a.points == b.points) then return a.name < b.name; end
+        return a.points > b.points;
+    end);
+
+    local total = 0;
+    for _, p in ipairs(order) do total = total + p.points; end
+
+    local header = ('**%s** - Points - %s - %d players, %d points total'):fmt(ev.name, os.date('%Y-%m-%d %H:%M'), #order, total);
+    local rows = { };
+    for i, p in ipairs(order) do
+        local party = (ev.parties > 1) and ('P%d%s'):fmt(p.party, p.leader and '*' or '') or '';
+        rows[#rows + 1] = ('%-4d %-16s %6d  %s'):fmt(i, p.name, p.points, party);
+    end
+    local title = ('%-4s %-16s %6s  %s'):fmt('#', 'Player', 'Points', ev.parties > 1 and 'Party' or '');
+    return split_messages(header, title, rows, '(no players)');
+end
+
+local function build_dbox_messages(ev)
+    local inside, outside = dbox_lists(ev);
+    local total = 0;
+    for _, s in ipairs(inside) do total = total + s.total; end
+    local header = ('**%s** - Delivery box - %s - %d item(s) from %d player(s)'):fmt(ev.name, os.date('%Y-%m-%d %H:%M'), total, #inside);
+    local rows = { };
+    local function add(s)
+        for j, it in ipairs(s.items) do
+            rows[#rows + 1] = ('%-16s %-24s %6d'):fmt(j == 1 and s.name or '', it.name:sub(1, 24), it.count);
+        end
+    end
+    for _, s in ipairs(inside) do add(s); end
+    if (#outside > 0) then
+        rows[#rows + 1] = '';
+        rows[#rows + 1] = '-- Not in this event --';
+        for _, s in ipairs(outside) do add(s); end
+    end
+    local title = ('%-16s %-24s %6s'):fmt('Player', 'Item', 'Count');
+    return split_messages(header, title, rows, '(nothing received yet)');
+end
+
+local function upload_event(ev)
+    return discord_send(ev, 'points', build_points_messages(ev));
+end
+
+upload_dbox = function (ev)
+    return discord_send(ev, 'dbox', build_dbox_messages(ev));
+end
+
+local dc_ui = {
+    req   = false,
+    title = { '' },
+    link  = { '' },
+};
+
+local function draw_discord_popup(ev)
+    local d = event_discord(ev);
+    if (dc_ui.req) then
+        dc_ui.title[1] = d.title;
+        dc_ui.link[1]  = d.target == 'existing' and d.thread_id or '';
+        imgui.OpenPopup('Discord##et_discord_event');
+        dc_ui.req = false;
+    end
+    if (not imgui.BeginPopup('Discord##et_discord_event')) then
+        return;
+    end
+    local post = { d.post };
+    if (imgui.Checkbox('Post this event to Discord', post)) then
+        d.post = post[1];
+        save();
+    end
+
+    if (discord_cfg().mode ~= 'forum') then
+        imgui.TextColored(COLOR_GREY, 'The webhook is set to a regular channel. Pick "Forum channel"');
+        imgui.TextColored(COLOR_GREY, 'in the Discord settings on the main screen for forum post options.');
+    elseif (d.post) then
+        imgui.Separator();
+        imgui.Text('Forum post:');
+        if (imgui.RadioButton('One post for this event (points and dbox updates are added to it)', d.target == 'event')) then
+            if (d.target ~= 'event') then d.thread_id = ''; d.pins = { }; end
+            d.target = 'event';
+            save();
+        end
+        if (imgui.RadioButton('Add to an existing post', d.target == 'existing')) then
+            if (d.target ~= 'existing') then d.thread_id = ''; d.pins = { }; end
+            d.target = 'existing';
+            dc_ui.link[1] = '';
+            save();
+        end
+        if (imgui.RadioButton('Start a new post every upload', d.target == 'new')) then
+            d.target = 'new';
+            d.thread_id = '';
+            d.pins = { };
+            save();
+        end
+
+        if (d.target == 'existing') then
+            imgui.Text('Post link or ID:');
+            imgui.SameLine();
+            imgui.PushItemWidth(300);
+            imgui.InputText('##dc_link', dc_ui.link, 128);
+            imgui.PopItemWidth();
+            imgui.SameLine();
+            if (imgui.Button('Set##dc_link_set')) then
+                local id = parse_thread_id(dc_ui.link[1]);
+                if (id == nil) then
+                    set_status('Right click the forum post > Copy Link, then paste it here.');
+                else
+                    d.thread_id = id;
+                    d.pins = { };
+                    dc_ui.link[1] = id;
+                    save();
+                end
+            end
+            imgui.TextColored(d.thread_id ~= '' and COLOR_GREEN or COLOR_GREY,
+                d.thread_id ~= '' and ('Posting into post %s.'):fmt(d.thread_id) or 'No post set yet.');
+        else
+            imgui.Text('Post title:');
+            imgui.SameLine();
+            imgui.PushItemWidth(300);
+            if (imgui.InputText('##dc_title', dc_ui.title, 100)) then
+                d.title = trim(dc_ui.title[1]);
+                save();
+            end
+            imgui.PopItemWidth();
+            if (imgui.IsItemHovered()) then
+                imgui.SetTooltip('Empty = the event name. "New post every upload" adds the date and time.');
+            end
+            if (d.target == 'event') then
+                if (d.thread_id ~= '') then
+                    imgui.TextColored(COLOR_GREEN, ('Posting into post %s.'):fmt(d.thread_id));
+                    imgui.SameLine();
+                    if (imgui.SmallButton('Start a new post next time')) then
+                        d.thread_id = '';
+                        d.pins = { };
+                        save();
+                    end
+                else
+                    imgui.TextColored(COLOR_GREY, 'The post is created on the first upload.');
+                end
+            end
+        end
+    end
+
+    imgui.Separator();
+    if (imgui.Button('Post Points')) then upload_event(ev); end
+    imgui.SameLine();
+    if (imgui.Button('Post Dbox')) then upload_dbox(ev); end
+    imgui.SameLine();
+    if (imgui.Button('Close')) then imgui.CloseCurrentPopup(); end
+    if (#ui.status > 0 and (os.clock() - ui.status_time) < 6.0) then
+        imgui.PushTextWrapPos(460);
+        imgui.TextColored(COLOR_RED, ui.status);
+        imgui.PopTextWrapPos();
+    end
+    imgui.EndPopup();
+end
+
+----------------------------------------------------------------------------------------------------
 -- Event view
 ----------------------------------------------------------------------------------------------------
 local function draw_event_view()
@@ -2124,9 +2635,13 @@ local function draw_event_view()
     imgui.SameLine();
     imgui.TextColored(COLOR_GREY, ('(%d players)'):fmt(#ev.players));
     imgui.SameLine();
-    if (imgui.Button('Upload to Discord')) then
-        upload_event(ev);
+    if (imgui.Button('Discord')) then
+        dc_ui.req = true;
     end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Post points or dbox to Discord, and this event\'s Discord settings.');
+    end
+    draw_discord_popup(ev);
 
     if (imgui.BeginTabBar('##event_tabs', ImGuiTabBarFlags_None)) then
         if (imgui.BeginTabItem('Players')) then
@@ -2190,6 +2705,8 @@ settings.register('settings', 'eventtracker_settings_update', function (s)
         data = s;
         ui.current = nil;
         ui.webhook[1] = data.webhook or '';
+        ui.bot_token[1] = (data.discord or { }).bot_token or '';
+        ui.tag_id[1] = (data.discord or { }).tag_id or '';
     end
 end);
 
@@ -2249,14 +2766,21 @@ ashita.events.register('command', 'eventtracker_command', function (e)
     elseif (sub == 'upload') then
         local ev = ui.current and data.events[ui.current];
         if (ev == nil) then
-            msg('Open an event first, then run /et upload.');
+            msg('Open an event first, then run /et upload [points|dbox].');
             return;
         end
         fix_event(ev);
-        upload_event(ev);
+        local what = (args[3] or 'points'):lower();
+        if (what == 'dbox') then
+            upload_dbox(ev);
+        elseif (what == 'all') then
+            if (upload_event(ev)) then upload_dbox(ev); end
+        else
+            upload_event(ev);
+        end
         msg(ui.status);
     else
-        msg('/et - toggle window | /et show | /et hide | /et delay <seconds> | /et upload');
+        msg('/et - toggle window | /et show | /et hide | /et delay <seconds> | /et upload [points|dbox|all]');
     end
 end);
 

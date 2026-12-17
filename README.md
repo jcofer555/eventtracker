@@ -13,11 +13,12 @@
 | `/et` | Toggle the window (it starts hidden when the addon loads) |
 | `/et show` / `/et hide` | Show or hide the window |
 | `/et delay <seconds>` | Delay between queued invites (0.5 to 30, default 2) |
-| `/et upload` | Upload the open event to Discord |
+| `/et upload [points\|dbox\|all]` | Post the open event's points list, dbox list, or both to Discord (default points) |
 
 ## Main window
 - Type an event name (for example `Waking The Beast`) and press **Add Event** or Enter.
 - Click an event name to open it. The event view replaces the list in the same window; **< Back** returns.
+- The **Discord** checkbox on each event decides whether that event can be posted to Discord.
 - **Remove** asks "Sure?" and needs a second click within 3 seconds.
 
 ## Players tab
@@ -102,9 +103,35 @@ One blacklist shared by every event (saved per character).
 
 ## Discord upload
 1. In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.
+   This works for a regular text channel and for a forum channel.
 2. In the addon's main screen open **Discord**, paste the URL and press **Save URL**.
-3. Open an event and press **Upload to Discord** (or type `/et upload`). It posts the players ranked by points,
-   with their party when you use an alliance. Long lists are split into several messages.
+3. Pick **Regular channel** or **Forum channel** to match the channel the webhook belongs to.
+4. Open an event and press **Discord**. The popup has **Post Points** and **Post Dbox**
+   (the Dbox Tracker tab also has a **Post to Discord** button, and `/et upload` works too).
+   Long lists are split into several messages.
+
+Per event settings (the **Discord** button in the event):
+- **Post this event to Discord**: uncheck to never post this event (same as the checkbox on the main screen).
+- Forum channels only:
+  - **One post for this event** (default): the first upload creates a forum post named after the event
+    (or the title you type), and every later points or dbox update is added to that same post.
+    **Start a new post next time** forgets the post. If the post was deleted, a new one is made automatically.
+  - **Add to an existing post**: right click a forum post > Copy Link, paste it and press **Set**.
+  - **Start a new post every upload**: each upload makes its own post, titled with the date and time.
+- If the forum requires a tag, put the tag's ID in **Forum tag ID** (Developer Mode, right click the tag > Copy ID).
+
+### Pinning
+A webhook cannot pin messages, so pinning uses a Discord bot:
+1. discord.com/developers/applications > New Application > **Bot** > **Reset Token** and copy the token.
+2. **OAuth2 > URL Generator**: scope `bot`, permissions **View Channels**, **Read Message History** and
+   **Pin Messages**. Open the link and add the bot to your server. Make sure it can see the channel or forum.
+   (Since February 2026 Discord needs the Pin Messages permission; Manage Messages alone is not enough.)
+3. In the addon's **Discord** settings tick **Pin posted messages**, paste the token and press **Save Token**.
+- Every message the addon posts is then pinned in its channel or forum post.
+- **Unpin the previous update** keeps only the newest points list and the newest dbox list pinned.
+- The bot only makes the pin calls; it does not need to stay online and does not need any intents.
+- The token is saved in plain text in the settings file below. Do not share that file.
+
 - The upload uses the HTTPS library bundled with Ashita, and falls back to Windows `curl.exe` if that is missing.
   The game pauses for a moment while it uploads.
 
