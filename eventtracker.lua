@@ -22,7 +22,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.9';
+addon.version = '1.10';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -2619,6 +2619,15 @@ upload_dbox = function (ev)
     return discord_send(ev, 'dbox', build_dbox_messages(ev));
 end
 
+-- Points, then dbox, with both results in the status line.
+local function upload_both(ev)
+    if (not upload_event(ev)) then return false; end
+    local first = ui.status;
+    local ok = upload_dbox(ev);
+    set_status(first .. ' ' .. ui.status);
+    return ok;
+end
+
 local dc_ui = {
     req   = false,
     title = { '' },
@@ -2662,6 +2671,8 @@ local function draw_discord_popup(ev)
     if (imgui.Button('Post Points')) then upload_event(ev); end
     imgui.SameLine();
     if (imgui.Button('Post Dbox')) then upload_dbox(ev); end
+    imgui.SameLine();
+    if (imgui.Button('Post Both')) then upload_both(ev); end
     imgui.SameLine();
     if (imgui.Button('Close')) then imgui.CloseCurrentPopup(); end
     if (#ui.status > 0 and (os.clock() - ui.status_time) < 6.0) then
@@ -2832,7 +2843,7 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         if (what == 'dbox') then
             upload_dbox(ev);
         elseif (what == 'all') then
-            if (upload_event(ev)) then upload_dbox(ev); end
+            upload_both(ev);
         else
             upload_event(ev);
         end
