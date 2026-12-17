@@ -22,7 +22,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.12';
+addon.version = '1.13';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -2686,23 +2686,23 @@ local function build_points_messages(ev)
 end
 
 local function build_dbox_messages(ev)
-    local inside, outside = dbox_lists(ev);
+    -- Only players in the event are posted; other senders stay in the addon.
+    local inside = dbox_lists(ev);
     local total = 0;
     for _, s in ipairs(inside) do total = total + s.total; end
 
     -- One field per sender (3 per row), at most 24 fields in an embed.
     local fields = { };
-    local function add(s, note)
+    local function add(s)
         local lines = { };
         for _, it in ipairs(s.items) do
             lines[#lines + 1] = ('%s %s %d'):fmt(md_safe(it.name), E_TIMES, it.count);
         end
-        fields[#fields + 1] = { name = ('%s (%d)%s'):fmt(s.name, s.total, note), value = table.concat(lines, '\n'), inline = true };
+        fields[#fields + 1] = { name = ('%s (%d)'):fmt(s.name, s.total), value = table.concat(lines, '\n'), inline = true };
     end
-    for _, s in ipairs(inside) do add(s, ''); end
-    for _, s in ipairs(outside) do add(s, ' - not in event'); end
+    for _, s in ipairs(inside) do add(s); end
 
-    local summary = ('**%d** item%s from **%d** player%s in this event'):fmt(total, total == 1 and '' or 's', #inside, #inside == 1 and '' or 's');
+    local summary = ('**%d** item%s from **%d** player%s'):fmt(total, total == 1 and '' or 's', #inside, #inside == 1 and '' or 's');
     if (#fields == 0) then summary = '*Nothing received yet.*'; end
 
     local groups = { };
