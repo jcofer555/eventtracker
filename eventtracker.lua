@@ -22,7 +22,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.10';
+addon.version = '1.11';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -952,12 +952,23 @@ local function webhook_id(url)
     return url:match('/webhooks/(%d+)/');
 end
 
--- Which upload a message is, from its first line: '**Event** - Points - ...' or '**Event** - Delivery box - ...'.
-local function message_kind(content)
-    local first = (content or ''):match('^[^\n]*') or '';
+-- Which upload a message is: 'points', 'dbox', 'more' (a later part) or nil.
+-- Embeds are told apart by their footer ('Event · Points', 'Event · Points · part 2/3'),
+-- plain text messages from older versions by their first line.
+local function message_kind(m)
+    local e = type(m.embeds) == 'table' and m.embeds[1] or nil;
+    local foot = (type(e) == 'table' and type(e.footer) == 'table') and tostring(e.footer.text or '') or '';
+    if (foot ~= '') then
+        if (foot:match(' part %d+/%d+$')) then return 'more'; end
+        if (foot:match(' Points$')) then return 'points'; end
+        if (foot:match(' Delivery box$')) then return 'dbox'; end
+        return nil;
+    end
+    local content = tostring(m.content or '');
+    local first = content:match('^[^\n]*') or '';
     if (first:match('^%*%*.*%*%* %- Points %- ')) then return 'points'; end
     if (first:match('^%*%*.*%*%* %- Delivery box %- ')) then return 'dbox'; end
-    if ((content or ''):sub(1, 3) == '```') then return 'more'; end
+    if (content:sub(1, 3) == '```') then return 'more'; end
     return nil;
 end
 
@@ -1001,13 +1012,13 @@ local function bot_find_post(url, title)
         for i = #list, 1, -1 do
             local m = list[i];
             if (type(m) == 'table' and tostring(m.webhook_id or '') == wid) then
-                local content = m.content;
-                if (content == nil or content == '') then
+                local full = m;
+                if ((m.content or '') == '' and (type(m.embeds) ~= 'table' or #m.embeds == 0)) then
                     local c2, r2 = http_request('GET', ('%s/messages/%s?thread_id=%s'):fmt(url, tostring(m.id), thread), nil, { });
-                    local full = json_decode(r2);
-                    content = (c2 == 200 and type(full) == 'table') and full.content or '';
+                    local j2 = json_decode(r2);
+                    full = (c2 == 200 and type(j2) == 'table') and j2 or { };
                 end
-                local kind = message_kind(content);
+                local kind = message_kind(full);
                 if (kind == 'points' or kind == 'dbox') then
                     cur = { tostring(m.id) };
                     msgs[kind] = cur;
@@ -1075,7 +1086,8 @@ local function discord_send(ev, kind, messages)
     local retried = false;
     local i = 1;
     while (i <= #messages) do
-        local content = json_string(messages[i]);
+        -- Each message is one embed; content is cleared so older plain text messages turn into embeds.
+        local content = ('"","embeds":[%s]'):fmt(messages[i]);
         local done    = false;
         local restart = false;
         repeat
@@ -2551,22 +2563,56 @@ end
 ----------------------------------------------------------------------------------------------------
 -- Discord uploads (points list and dbox list) and the per event Discord settings popup
 ----------------------------------------------------------------------------------------------------
--- Splits a header and table rows into messages under Discord's 2000 character limit.
-local function split_messages(header, title, rows, empty)
-    local messages = { };
-    local cur = header .. '\n```\n' .. title .. '\n';
-    for _, r in ipairs(rows) do
-        if (#cur + #r + 5 > 1900) then
-            messages[#messages + 1] = cur .. '```';
-            cur = '```\n' .. title .. '\n';
+-- Discord embeds: one embed per message, gold for points and blue for dbox.
+local E_GOLD1  = '\240\159\165\135';   -- 1st place medal
+local E_GOLD2  = '\240\159\165\136';   -- 2nd place medal
+local E_GOLD3  = '\240\159\165\137';   -- 3rd place medal
+local E_TROPHY = '\240\159\143\134';
+local E_BOX    = '\240\159\147\166';
+local E_STAR   = '\226\152\133';
+local E_TIMES  = '\195\151';
+local E_DOT    = '\194\183';
+local EMBED_GOLD = 0xF1C40F;
+local EMBED_BLUE = 0x3498DB;
+local MEDALS = { E_GOLD1, E_GOLD2, E_GOLD3 };
+
+-- Discord's markdown characters in player and item names are shown as typed.
+local function md_safe(s)
+    return (tostring(s):gsub('([\\%*_~`|>])', '\\%1'));
+end
+
+local function iso_time()
+    return os.date('!%Y-%m-%dT%H:%M:%SZ');
+end
+
+-- One embed as JSON. fields = { { name, value, inline } }.
+local function embed_json(e)
+    local parts = {
+        '"title":' .. json_string(e.title:sub(1, 250)),
+        ('"color":%d'):fmt(e.color),
+        '"timestamp":' .. json_string(iso_time()),
+        '"footer":{"text":' .. json_string(e.footer) .. '}',
+    };
+    if (e.description ~= nil and e.description ~= '') then
+        parts[#parts + 1] = '"description":' .. json_string(e.description);
+    end
+    if (e.fields ~= nil and #e.fields > 0) then
+        local f = { };
+        for _, x in ipairs(e.fields) do
+            f[#f + 1] = ('{"name":%s,"value":%s,"inline":%s}'):fmt(json_string(x.name:sub(1, 250)),
+                json_string(x.value:sub(1, 1000)), x.inline and 'true' or 'false');
         end
-        cur = cur .. r .. '\n';
+        parts[#parts + 1] = '"fields":[' .. table.concat(f, ',') .. ']';
     end
-    if (#rows == 0) then
-        cur = cur .. empty .. '\n';
-    end
-    messages[#messages + 1] = cur .. '```';
-    return messages;
+    return '{' .. table.concat(parts, ',') .. '}';
+end
+
+-- Footer text, also used to tell the addon's messages apart when searching a post:
+-- 'Event · Points' on the first message, 'Event · Points · part 2/3' on the rest.
+local function embed_footer(ev, what, i, n)
+    local f = ('%s %s %s'):fmt(ev.name, E_DOT, what);
+    if (i > 1) then f = ('%s %s part %d/%d'):fmt(f, E_DOT, i, n); end
+    return f;
 end
 
 local function build_points_messages(ev)
@@ -2576,39 +2622,86 @@ local function build_points_messages(ev)
         if (a.points == b.points) then return a.name < b.name; end
         return a.points > b.points;
     end);
-
     local total = 0;
     for _, p in ipairs(order) do total = total + p.points; end
 
-    local header = ('**%s** - Points - %s - %d players, %d points total'):fmt(ev.name, os.date('%Y-%m-%d %H:%M'), #order, total);
-    local rows = { };
+    -- Ranked lines, split into descriptions under Discord's 4096 character limit.
+    local chunks, cur = { }, '';
     for i, p in ipairs(order) do
-        local party = (ev.parties > 1) and ('P%d%s'):fmt(p.party, p.leader and '*' or '') or '';
-        rows[#rows + 1] = ('%-4d %-16s %6d  %s'):fmt(i, p.name, p.points, party);
+        local rank = MEDALS[i] or ('`%2d.`'):fmt(i);
+        local party = '';
+        if (ev.parties > 1) then
+            party = (' %s P%d%s'):fmt(E_DOT, p.party, p.leader and (' ' .. E_STAR) or '');
+        end
+        local line = ('%s **%s** %s %d pt%s%s'):fmt(rank, md_safe(p.name), E_DOT, p.points, p.points == 1 and '' or 's', party);
+        if (#cur + #line + 1 > 3800) then
+            chunks[#chunks + 1] = cur;
+            cur = '';
+        end
+        cur = cur .. (cur == '' and '' or '\n') .. line;
     end
-    local title = ('%-4s %-16s %6s  %s'):fmt('#', 'Player', 'Points', ev.parties > 1 and 'Party' or '');
-    return split_messages(header, title, rows, '(no players)');
+    if (cur == '') then cur = '*No players yet.*'; end
+    chunks[#chunks + 1] = cur;
+
+    local messages = { };
+    for i, text in ipairs(chunks) do
+        local e = {
+            title       = ('%s %s %s Points'):fmt(E_TROPHY, ev.name, E_DOT),
+            color       = EMBED_GOLD,
+            description = text,
+            footer      = embed_footer(ev, 'Points', i, #chunks),
+        };
+        if (i == 1) then
+            e.fields = {
+                { name = 'Players', value = tostring(#order), inline = true },
+                { name = 'Total points', value = tostring(total), inline = true },
+            };
+            if (ev.parties > 1) then
+                e.fields[3] = { name = 'Parties', value = tostring(ev.parties), inline = true };
+            end
+        end
+        messages[i] = embed_json(e);
+    end
+    return messages;
 end
 
 local function build_dbox_messages(ev)
     local inside, outside = dbox_lists(ev);
     local total = 0;
     for _, s in ipairs(inside) do total = total + s.total; end
-    local header = ('**%s** - Delivery box - %s - %d item(s) from %d player(s)'):fmt(ev.name, os.date('%Y-%m-%d %H:%M'), total, #inside);
-    local rows = { };
-    local function add(s)
-        for j, it in ipairs(s.items) do
-            rows[#rows + 1] = ('%-16s %-24s %6d'):fmt(j == 1 and s.name or '', it.name:sub(1, 24), it.count);
+
+    -- One field per sender (3 per row), at most 24 fields in an embed.
+    local fields = { };
+    local function add(s, note)
+        local lines = { };
+        for _, it in ipairs(s.items) do
+            lines[#lines + 1] = ('%s %s %d'):fmt(md_safe(it.name), E_TIMES, it.count);
         end
+        fields[#fields + 1] = { name = ('%s (%d)%s'):fmt(s.name, s.total, note), value = table.concat(lines, '\n'), inline = true };
     end
-    for _, s in ipairs(inside) do add(s); end
-    if (#outside > 0) then
-        rows[#rows + 1] = '';
-        rows[#rows + 1] = '-- Not in this event --';
-        for _, s in ipairs(outside) do add(s); end
+    for _, s in ipairs(inside) do add(s, ''); end
+    for _, s in ipairs(outside) do add(s, ' - not in event'); end
+
+    local summary = ('**%d** item%s from **%d** player%s in this event'):fmt(total, total == 1 and '' or 's', #inside, #inside == 1 and '' or 's');
+    if (#fields == 0) then summary = '*Nothing received yet.*'; end
+
+    local groups = { };
+    for i = 1, math.max(1, math.ceil(#fields / 24)) do
+        local g = { };
+        for j = (i - 1) * 24 + 1, math.min(#fields, i * 24) do g[#g + 1] = fields[j]; end
+        groups[i] = g;
     end
-    local title = ('%-16s %-24s %6s'):fmt('Player', 'Item', 'Count');
-    return split_messages(header, title, rows, '(nothing received yet)');
+    local messages = { };
+    for i, g in ipairs(groups) do
+        messages[i] = embed_json({
+            title       = ('%s %s %s Delivery Box'):fmt(E_BOX, ev.name, E_DOT),
+            color       = EMBED_BLUE,
+            description = (i == 1) and summary or nil,
+            fields      = g,
+            footer      = embed_footer(ev, 'Delivery box', i, #groups),
+        });
+    end
+    return messages;
 end
 
 local function upload_event(ev)

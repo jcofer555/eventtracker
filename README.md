@@ -110,6 +110,9 @@ One blacklist shared by every event (saved per character).
    and the **Post Points**, **Post Dbox** and **Post Both** buttons
    (the Dbox Tracker tab also has a **Post to Discord** button, and `/et upload` works too).
    Long lists are split into several messages.
+   Messages are Discord embeds: a gold **Points** card (players ranked, medals for the top three, party and
+   leader star in an alliance, player count and total) and a blue **Delivery Box** card (one box per sender
+   with their items). The footer shows the event name and the time of the last update.
 
 How the title works:
 - If a post with that title already exists, the points message (or dbox message) in it is **edited in place**,
