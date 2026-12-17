@@ -1,7 +1,7 @@
 # EventTracker (Ashita v4 addon for HorizonXI)
 
 ## Install
-1. Copy the `eventtracker` folder (both `eventtracker.lua` and `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
+1. Copy the `eventtracker` folder (`eventtracker.lua`, `at.lua`, `atlist.lua` and `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
    `HorizonXI\Game\addons\eventtracker\eventtracker.lua`.
 2. In game: `/addon load eventtracker`
 3. To load it every time, add `/addon load eventtracker` to
@@ -14,6 +14,7 @@
 | `/et show` / `/et hide` | Show or hide the window |
 | `/et delay <seconds>` | Delay between queued invites (0.5 to 30, default 2) |
 | `/et upload [points\|dbox\|all]` | Post the open event's points list, dbox list, or both to Discord (default points) |
+| `/et at <Tab phrase>` | Teach the addon an auto-translate item or key item so you can type it as `{Name}` (phrases are built in) |
 
 ## Main window
 - Type an event name (for example `Waking The Beast`) and press **Add Event** or Enter.
@@ -74,6 +75,7 @@
   You can tick several channels at once (for example Say and Tell). Every line goes out at least 2 seconds
   after the one before it (or the invite delay, if that is longer), so no channel's message gets dropped.
   The `>>` share on the Dbox Tracker tab works the same way.
+  The popup also has an optional **Message** line that is sent first, and it can use auto-translate (see below).
 - **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
 - Removing a player (any remove button) keeps their points. They are listed at the bottom under
   **Removed players (points kept)**. **Add Back** puts them back in the event with their points (adding the same
@@ -140,6 +142,23 @@ A webhook cannot pin messages, so pinning uses a Discord bot:
 
 - The upload uses the HTTPS library bundled with Ashita, and falls back to Windows `curl.exe` if that is missing.
   The game pauses for a moment while it uploads.
+
+## Auto-translate in chat messages
+Every message the addon sends in Say, Tell, Party, Linkshell, Linkshell2, Yell or Shout (shares and Tell Leaders)
+can use the game's auto-translate phrases. Type a phrase in curly brackets, like `{Thank you.}` or `{Good job!}`,
+and it goes out as a real auto-translate phrase (the green brackets), so players on a Japanese client read it in Japanese.
+This works the same way as in the xmacro addon and uses the same phrase list.
+
+- Type tags in the share popup's **Message** box, or in an event's name (it starts every points line).
+- Open **Auto-translate phrases** in the share popup to search by name or category. Click a phrase to add its tag
+  to the end of the message.
+- Every English phrase is built in (`atlist.lua`). Upper or lower case doesn't matter. A name the game uses more
+  than once has its category added, like `{Fire (General Terms)}`.
+- Items and key items aren't built in. Type `/et at ` in the chat line, press **Tab**, pick one, and press **Enter**.
+  The addon says `Learned {Name}`, and you can type that tag from then on. Learned ones are kept in
+  `addons\eventtracker\autotranslate.txt`.
+- A tag that isn't a known phrase is sent as typed, and the popup shows it in red.
+- A phrase takes 6 bytes of the 128-byte chat limit, so line lengths are counted that way.
 
 ## Where data is saved
 `HorizonXI\Game\config\addons\eventtracker\<Character>_<id>\settings.lua`

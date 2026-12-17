@@ -17,12 +17,14 @@
 *   /et show | hide     Show or hide the window.
 *   /et delay <sec>     Set the delay between queued invites (default 2).
 *   /et upload [points|dbox|all]  Post the open event to Discord (default: points).
+*   /et at <Tab phrase> Teach the addon an auto-translate item or key item, so it can be
+*                       typed as {Name} in chat messages (all phrases are built in).
 *   /et help            Show the command list.
 --]]
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.13';
+addon.version = '1.14';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -30,6 +32,7 @@ require('common');
 local chat     = require('chat');
 local imgui    = require('imgui');
 local settings = require('settings');
+local at       = require('at');   -- auto-translate {Phrase} tags (at.lua + atlist.lua)
 
 ----------------------------------------------------------------------------------------------------
 -- Saved data
@@ -441,7 +444,8 @@ local function process_invites()
         return;
     end
     local item = table.remove(invite.queue, 1);
-    AshitaCore:GetChatManager():QueueCommand(1, item.cmd);
+    -- Chat lines: {Phrase} tags become real auto-translate phrases.
+    AshitaCore:GetChatManager():QueueCommand(1, item.chat and at.from_tags(item.cmd) or item.cmd);
     if (item.name ~= '' and (item.cmd:find('^/pcmd add') or item.cmd:find('^/acmd add'))) then
         table.insert(invite.pending, { name = item.name, time = now });
     end
@@ -1566,6 +1570,9 @@ local share = {
     req   = false,
     modes = { { true } },   -- one checkbox per channel in SHARE_MODES, Say picked by default
     tell  = { '' },
+    text  = { '' },          -- optional message sent first, {Phrase} tags allowed
+    at_search = { '' },      -- auto-translate phrase finder
+    at_cat    = nil,
 };
 for i = 2, #SHARE_MODES do share.modes[i] = { false }; end
 
@@ -1580,6 +1587,31 @@ local function chat_safe(text)
     return (tostring(text):gsub('%c', ''));
 end
 
+-- Length of a line as the game gets it: each {Phrase} tag is sent as 6 bytes.
+local function chat_len(text)
+    return #at.from_tags(text);
+end
+
+-- Cuts a line down to max bytes as sent (default MAX_CHAT_LINE), without splitting a {Phrase} tag.
+local function fit_chat(text, max)
+    max = max or MAX_CHAT_LINE;
+    while (chat_len(text) > max) do
+        local cut = text:match('^(.*){[^{}]*}$');
+        if (cut == nil) then
+            cut = text:sub(1, -2):gsub('{[^{}]*$', '');   -- drop a tag that was cut in half
+        end
+        text = cut;
+    end
+    return text;
+end
+
+-- Names of {tags} in the text that are not known auto-translate phrases.
+local function unknown_tags(text)
+    local unknown = { };
+    at.from_tags(text, unknown);
+    return unknown;
+end
+
 -- Builds the chat lines for the selected players, highest points first.
 local function share_lines(ev, st)
     local list = { };
@@ -1592,12 +1624,12 @@ local function share_lines(ev, st)
     end);
     local lines = { };
     local title = chat_safe(ev.name);
-    if (#title > 40) then title = title:sub(1, 40); end   -- leave room for names on every line
+    title = fit_chat(title, 40);   -- leave room for names on every line
     local head = title .. ' points: ';
     local cur = head;
     for i, p in ipairs(list) do
         local part = ('%s %d'):fmt(p.name, p.points);
-        if (cur ~= head and #cur + #part + 2 > MAX_CHAT_LINE - 8) then   -- 8 = room for " (1/3)"
+        if (cur ~= head and chat_len(cur) + #part + 2 > MAX_CHAT_LINE - 8) then   -- 8 = room for " (1/3)"
             lines[#lines + 1] = cur;
             cur = head;
         end
@@ -1608,7 +1640,7 @@ local function share_lines(ev, st)
     if (#lines > 1) then
         for i = 1, #lines do
             local tag = (' (%d/%d)'):fmt(i, #lines);
-            if (#lines[i] + #tag <= MAX_CHAT_LINE) then lines[i] = lines[i] .. tag; end
+            if (chat_len(lines[i]) + #tag <= MAX_CHAT_LINE) then lines[i] = lines[i] .. tag; end
         end
     end
     return lines;
@@ -1616,6 +1648,13 @@ end
 
 -- Sends chat lines in every channel checked in the share popup.
 local function send_lines(lines)
+    -- The optional message from the popup goes first, as its own line.
+    local text = fit_chat(chat_safe(trim(share.text[1])));
+    if (text ~= '') then
+        local all = { text };
+        for _, l in ipairs(lines) do all[#all + 1] = l; end
+        lines = all;
+    end
     if (#lines == 0) then
         set_status('Nothing to share.');
         return false;
@@ -1647,21 +1686,87 @@ local function send_lines(lines)
             table.insert(invite.queue, { cmd = ('%s %s'):fmt(prefix, l), name = '', chat = true });
         end
     end
-    set_status(('Sharing %d line(s) in %s.'):fmt(#lines, table.concat(labels, ', ')));
+    local unknown = unknown_tags(table.concat(lines, ' '));
+    if (#unknown > 0) then
+        set_status(('Sharing %d line(s) in %s. Not auto-translate phrases, sent as typed: {%s}'):fmt(
+            #lines, table.concat(labels, ', '), table.concat(unknown, '}, {')));
+    else
+        set_status(('Sharing %d line(s) in %s.'):fmt(#lines, table.concat(labels, ', ')));
+    end
     return true;
 end
 
 local function send_share(ev, st)
     local lines = share_lines(ev, st);
-    if (#lines == 0) then
-        set_status('Select the players to share first.');
+    if (#lines == 0 and trim(share.text[1]) == '') then
+        set_status('Select the players to share first, or type a message.');
         return false;
     end
     return send_lines(lines);
 end
 
+-- Optional message line with the auto-translate phrase finder, used by both share popups.
+local function draw_share_message()
+    imgui.Text('Message (optional, sent first):');
+    imgui.PushItemWidth(360);
+    imgui.InputText('##share_text', share.text, 256);
+    imgui.PopItemWidth();
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Type an auto-translate phrase in curly brackets, like {Thank you.} or {Good job!}.\nIt works in the event name too. Pick one below to add it.');
+    end
+    local text = trim(share.text[1]);
+    if (text ~= '') then
+        local unknown = unknown_tags(text);
+        if (#unknown > 0) then
+            imgui.TextColored(COLOR_RED, ('Not auto-translate phrases (sent as typed): {%s}'):fmt(table.concat(unknown, '}, {')));
+        end
+        local n = chat_len(chat_safe(text));
+        if (n > MAX_CHAT_LINE) then
+            imgui.TextColored(COLOR_RED, ('Message is %d bytes, only the first %d are sent.'):fmt(n, MAX_CHAT_LINE));
+        end
+    end
+    if (imgui.CollapsingHeader('Auto-translate phrases##share_at')) then
+        imgui.PushItemWidth(180);
+        imgui.InputText('Search##share_at_search', share.at_search, 64);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        local cat_list = at.categories();
+        local cat_label = 'All categories';
+        for _, c in ipairs(cat_list) do
+            if (c[1] == share.at_cat) then cat_label = c[2]; end
+        end
+        imgui.PushItemWidth(170);
+        if (imgui.BeginCombo('##share_at_cat', cat_label)) then
+            if (imgui.Selectable('All categories', share.at_cat == nil)) then share.at_cat = nil; end
+            for i, c in ipairs(cat_list) do
+                imgui.PushID(('share_at_cat_%d'):fmt(i));
+                if (imgui.Selectable(c[2], c[1] == share.at_cat)) then share.at_cat = c[1]; end
+                imgui.PopID();
+            end
+            imgui.EndCombo();
+        end
+        imgui.PopItemWidth();
+        imgui.TextDisabled('Click a phrase to add it to the end of the message.');
+        local found = at.search(share.at_search[1], share.at_cat, 200);
+        imgui.BeginChild('##share_at_list', { 360, 150 });
+        for i, e in ipairs(found) do
+            imgui.PushID(('share_at_%d'):fmt(i));
+            if (imgui.Selectable(e[1], false)) then
+                local cur = share.text[1];
+                if (cur ~= '' and not cur:match('%s$')) then cur = cur .. ' '; end
+                share.text[1] = cur .. '{' .. e[1] .. '}';
+            end
+            imgui.PopID();
+        end
+        if (#found == 0) then imgui.TextDisabled('No phrases match.'); end
+        imgui.EndChild();
+    end
+end
+
 -- Channel picker used by both share popups. Returns true when Send was pressed.
 local function draw_share_channels()
+    draw_share_message();
+    imgui.Separator();
     imgui.Text('Send to (pick one or more):');
     for i, m in ipairs(SHARE_MODES) do
         imgui.Checkbox(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.modes[i]);
@@ -1694,22 +1799,8 @@ local function draw_share_popup(ev, st)
         imgui.TextColored(COLOR_GREY, l);
     end
     imgui.Separator();
-    imgui.Text('Send to (pick one or more):');
-    for i, m in ipairs(SHARE_MODES) do
-        imgui.Checkbox(('%s (%s)##share_%d'):fmt(m.label, m.cmd, i), share.modes[i]);
-    end
-    if (tell_picked()) then
-        imgui.PushItemWidth(150);
-        imgui.InputText('Player name##share_tell', share.tell, 16);
-        imgui.PopItemWidth();
-    end
-    imgui.Separator();
-    if (imgui.Button('Send##share_send')) then
+    if (draw_share_channels()) then
         if (send_share(ev, st)) then imgui.CloseCurrentPopup(); end
-    end
-    imgui.SameLine();
-    if (imgui.Button('Cancel##share_cancel')) then
-        imgui.CloseCurrentPopup();
     end
     imgui.EndPopup();
 end
@@ -2344,7 +2435,7 @@ local function draw_dbox_share_popup()
     local sh = dbox_ui.share;
     if (sh ~= nil) then
         local line = chat_safe(('Delivery box: %s x%d from %s'):fmt(sh.name, sh.count, sh.sender));
-        if (#line > MAX_CHAT_LINE) then line = line:sub(1, MAX_CHAT_LINE); end
+        line = fit_chat(line);
         imgui.Text(line);
         imgui.Separator();
         if (draw_share_channels()) then
@@ -2945,6 +3036,19 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         data.invite_delay = d;
         save();
         msg(('Invite delay set to %.1f seconds.'):fmt(d));
+    elseif (sub == 'at') then
+        -- /et at <phrase>: type "/et at ", press Tab to pick an auto-translate item or key item,
+        -- then Enter. The addon learns it, so it can be typed as {Name} in a message.
+        local rest = e.command:match('^%S+%s+%S+%s*(.*)$') or '';
+        local found = at.learn_all(rest);
+        at.save();
+        if (#found == 0) then
+            msg(('Type /et at, then press Tab to pick an auto-translate phrase, then Enter. Known phrases: %d.'):fmt(at.count()));
+            return;
+        end
+        for _, n in ipairs(found) do
+            msg(('Learned {%s}. Type {%s} in a share message to use it.'):fmt(n, n));
+        end
     elseif (sub == 'upload') then
         local ev = ui.current and data.events[ui.current];
         if (ev == nil) then
@@ -2962,10 +3066,15 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         end
         msg(ui.status);
     else
-        msg('/et - toggle window | /et show | /et hide | /et delay <seconds> | /et upload [points|dbox|all]');
+        msg('/et - toggle window | /et show | /et hide | /et delay <seconds> | /et upload [points|dbox|all] | /et at <Tab phrase>');
     end
+end);
+
+ashita.events.register('load', 'eventtracker_load', function ()
+    at.load();
 end);
 
 ashita.events.register('unload', 'eventtracker_unload', function ()
     save();
+    at.save();
 end);
