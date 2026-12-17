@@ -106,6 +106,7 @@ One blacklist shared by every event (saved per character).
    This works for a regular text channel and for a forum channel.
 2. In the addon's main screen open **Discord**, paste the URL and press **Save URL**.
 3. Pick **Regular channel** or **Forum channel** to match the channel the webhook belongs to.
+   If the wrong one is picked, the first upload notices it, switches the setting and posts again.
 4. Open an event and press **Discord**. The popup has one field, **Post title** (starts as the event name),
    and the **Post Points**, **Post Dbox** and **Post Both** buttons
    (the Dbox Tracker tab also has a **Post to Discord** button, and `/et upload` works too).

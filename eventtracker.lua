@@ -22,7 +22,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.11';
+addon.version = '1.12';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -1039,7 +1039,7 @@ end
 --   The addon remembers each title's post and messages. When the title is known (or a forum post
 --   with that title is found with the bot), the old points or dbox message is edited in place.
 --   Otherwise a new forum post with that title is made (or new messages, in a regular channel).
-local function discord_send(ev, kind, messages)
+local function discord_send(ev, kind, messages, switched)
     local cfg = discord_cfg();
     local d   = event_discord(ev);
     local url = trim(data.webhook);
@@ -1130,6 +1130,26 @@ local function discord_send(ev, kind, messages)
                     rec.thread, rec.channel, rec.msgs, old, ids = '', '', { }, { }, { };
                     restart = true;
                     break;
+                end
+                -- Wrong channel type picked: switch it and try once more.
+                --   220001: forum webhook used without a post, 220003: post made through a regular channel webhook.
+                local msg_l = tostring((json_decode(reply) or { }).message or ''):lower();
+                local to_channel = forum and (dcode == 220003 or msg_l:find('only create threads in forum', 1, true) ~= nil);
+                local to_forum   = (not forum) and (dcode == 220001 or msg_l:find('must have a thread_name or thread_id', 1, true) ~= nil);
+                if ((to_channel or to_forum) and not switched and edited == 0 and created == 0) then
+                    cfg.mode = to_channel and 'channel' or 'forum';
+                    ui.tag_id[1] = cfg.tag_id;
+                    save();
+                    local ok = discord_send(ev, kind, messages, true);
+                    set_status(('This webhook is for a %s, so the Discord setting was switched to "%s". %s'):fmt(
+                        to_channel and 'regular channel' or 'forum channel',
+                        to_channel and 'Regular channel' or 'Forum channel', ui.status));
+                    return ok;
+                end
+                if (to_channel) then
+                    text = 'this webhook is for a regular channel. Pick "Regular channel" in the Discord settings, or use a forum channel\'s webhook.';
+                elseif (to_forum) then
+                    text = 'this webhook is for a forum channel. Pick "Forum channel" in the Discord settings.';
                 end
                 set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, text));
                 return false;
