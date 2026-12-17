@@ -9,8 +9,8 @@
 *       Points  : give or take points from selected players or everyone,
 *                 with a -/+ amount box you can also click and type into.
 *   - Post an event's points list and dbox list to Discord through a webhook, to a regular
-*     channel or a forum channel (one post per event, an existing post, or a new post each time).
-*     Optionally pins the posted messages with a Discord bot token.
+*     channel or a forum channel. Uploads go under a post title: if that post exists its
+*     messages are edited in place, otherwise a new post is made. Optional pinning (bot token).
 *
 * Commands:
 *   /et                 Toggle the window.
@@ -22,7 +22,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.8';
+addon.version = '1.9';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -38,7 +38,7 @@ local default_settings = T{
     invite_delay = 2.0,
     webhook      = '',
     -- Discord: mode 'channel' or 'forum', bot token for pinning, optional forum tag id.
-    discord      = T{ mode = 'channel', bot_token = '', tag_id = '', pin = false, unpin_old = false },
+    discord      = T{ mode = 'channel', bot_token = '', tag_id = '', pin = false, posts = T{ } },
     events       = T{ },
     -- Delivery box pickups, shared by all events: dbox.senders[sender][lower item name] = { name = 'Item', count = n }
     dbox         = T{ senders = T{ } },
@@ -732,36 +732,26 @@ local function discord_cfg()
     c.bot_token = tostring(c.bot_token or '');
     c.tag_id    = tostring(c.tag_id or '');
     c.pin       = (c.pin == true);
-    c.unpin_old = (c.unpin_old == true);
+    c.unpin_old = nil;
+    -- Posts the addon made, by '<mode>:<lower title>':
+    --   { webhook, title, thread (forum post id), channel, msgs = { points = { ids }, dbox = { ids } } }
+    if (type(c.posts) ~= 'table') then c.posts = { }; end
     return c;
 end
 
 -- Per event Discord settings.
---   post      : false = this event is never posted
---   target    : 'event' (one post per event), 'existing' (a post you pick), 'new' (new post every upload)
---   thread_id : the forum post (thread) the messages go to
---   title     : forum post title (empty = event name)
---   pins      : message ids pinned by the last upload, per kind ('points', 'dbox')
+--   post  : false = this event is never posted
+--   title : the post title its uploads go under (empty = event name)
 local function event_discord(ev)
     local d = ev.discord;
     if (type(d) ~= 'table') then
         d = { };
         ev.discord = d;
     end
-    d.post = (d.post ~= false);
-    if (d.target ~= 'existing' and d.target ~= 'new') then d.target = 'event'; end
-    d.thread_id = tostring(d.thread_id or '');
-    d.title     = tostring(d.title or '');
-    if (type(d.pins) ~= 'table') then d.pins = { }; end
+    d.post  = (d.post ~= false);
+    d.title = tostring(d.title or '');
+    d.target, d.thread_id, d.pins = nil, nil, nil;   -- settings from v1.8
     return d;
-end
-
--- Accepts a post id or a Discord link (https://discord.com/channels/<server>/<post>[/<message>]).
-local function parse_thread_id(text)
-    text = trim(text or '');
-    local id = text:match('/channels/%d+/(%d+)');
-    if (id == nil) then id = text:match('^(%d+)$'); end
-    return id;
 end
 
 local function json_string(s)
@@ -937,21 +927,108 @@ local function discord_error(code, reply)
     return text, (type(j) == 'table' and tonumber(j.code)) or 0;
 end
 
--- Bot API call for pin (PUT) and unpin (DELETE).
-local function bot_pin(method, channel_id, message_id)
-    local token = trim(discord_cfg().bot_token);
-    local code, reply = http_request(method, ('%s/channels/%s/messages/pins/%s'):fmt(DISCORD_API, channel_id, message_id), nil, {
-        ['Authorization'] = 'Bot ' .. token,
+local function bot_token_ok(t)
+    -- Bot tokens are three dot separated base64 parts.
+    return trim(t):match('^[%w_%-]+%.[%w_%-]+%.[%w_%-]+$') ~= nil;
+end
+
+local function bot_headers()
+    return {
+        ['Authorization'] = 'Bot ' .. trim(discord_cfg().bot_token),
         ['User-Agent']    = ('DiscordBot (https://github.com/jcofer555/eventtracker, %s)'):fmt(addon.version),
-    });
+    };
+end
+
+-- Pins a message (bot token only).
+local function bot_pin(channel_id, message_id)
+    local code, reply = http_request('PUT', ('%s/channels/%s/messages/pins/%s'):fmt(DISCORD_API, channel_id, message_id), nil, bot_headers());
     if (code >= 200 and code < 300) then
         return true;
     end
     return false, (discord_error(code, reply));
 end
 
--- Sends the messages of one upload. kind is 'points' or 'dbox' (each kind keeps its own pins).
-local function discord_send(ev, kind, messages, title_suffix)
+local function webhook_id(url)
+    return url:match('/webhooks/(%d+)/');
+end
+
+-- Which upload a message is, from its first line: '**Event** - Points - ...' or '**Event** - Delivery box - ...'.
+local function message_kind(content)
+    local first = (content or ''):match('^[^\n]*') or '';
+    if (first:match('^%*%*.*%*%* %- Points %- ')) then return 'points'; end
+    if (first:match('^%*%*.*%*%* %- Delivery box %- ')) then return 'dbox'; end
+    if ((content or ''):sub(1, 3) == '```') then return 'more'; end
+    return nil;
+end
+
+-- Looks for a forum post with this title on Discord (bot token needed), for posts the addon
+-- does not remember (made from another character or another computer).
+-- Returns the post (thread) id and the ids of the addon's last points and dbox messages in it.
+local function bot_find_post(url, title)
+    local code, reply = http_request('GET', url, nil, { });
+    local hook = json_decode(reply);
+    if (code ~= 200 or type(hook) ~= 'table' or hook.channel_id == nil or hook.guild_id == nil) then
+        return nil;
+    end
+    local forum, want = tostring(hook.channel_id), title:lower();
+    local thread = nil;
+    local function search(path)
+        local c, r = http_request('GET', DISCORD_API .. path, nil, bot_headers());
+        local j = json_decode(r);
+        if (c ~= 200 or type(j) ~= 'table' or type(j.threads) ~= 'table') then return; end
+        for _, t in ipairs(j.threads) do
+            if (tostring(t.parent_id) == forum and tostring(t.name or ''):lower() == want) then
+                thread = tostring(t.id);
+                return;
+            end
+        end
+    end
+    search(('/guilds/%s/threads/active'):fmt(tostring(hook.guild_id)));
+    if (thread == nil) then
+        search(('/channels/%s/threads/archived/public?limit=100'):fmt(forum));
+    end
+    if (thread == nil) then
+        return nil;
+    end
+
+    -- The addon's own messages in the post, oldest first. A bot cannot read message text without
+    -- the Message Content intent, so the text is read back through the webhook instead.
+    local msgs = { };
+    code, reply = http_request('GET', ('%s/channels/%s/messages?limit=100'):fmt(DISCORD_API, thread), nil, bot_headers());
+    local list = json_decode(reply);
+    if (code == 200 and type(list) == 'table') then
+        local wid, cur = webhook_id(url), nil;
+        for i = #list, 1, -1 do
+            local m = list[i];
+            if (type(m) == 'table' and tostring(m.webhook_id or '') == wid) then
+                local content = m.content;
+                if (content == nil or content == '') then
+                    local c2, r2 = http_request('GET', ('%s/messages/%s?thread_id=%s'):fmt(url, tostring(m.id), thread), nil, { });
+                    local full = json_decode(r2);
+                    content = (c2 == 200 and type(full) == 'table') and full.content or '';
+                end
+                local kind = message_kind(content);
+                if (kind == 'points' or kind == 'dbox') then
+                    cur = { tostring(m.id) };
+                    msgs[kind] = cur;
+                elseif (kind == 'more' and cur ~= nil) then
+                    cur[#cur + 1] = tostring(m.id);
+                else
+                    cur = nil;
+                end
+            else
+                cur = nil;
+            end
+        end
+    end
+    return thread, msgs;
+end
+
+-- Sends one upload (kind is 'points' or 'dbox') under the event's post title.
+--   The addon remembers each title's post and messages. When the title is known (or a forum post
+--   with that title is found with the bot), the old points or dbox message is edited in place.
+--   Otherwise a new forum post with that title is made (or new messages, in a regular channel).
+local function discord_send(ev, kind, messages)
     local cfg = discord_cfg();
     local d   = event_discord(ev);
     local url = trim(data.webhook);
@@ -960,104 +1037,150 @@ local function discord_send(ev, kind, messages, title_suffix)
         return false;
     end
     if (not d.post) then
-        set_status(('Discord posting is turned off for "%s" (Discord button in the event, or the list on the main screen).'):fmt(ev.name));
+        set_status(('Discord posting is turned off for "%s" (checkbox in the event list on the main screen).'):fmt(ev.name));
         return false;
     end
     local forum = (cfg.mode == 'forum');
-    if (forum and d.target == 'existing' and d.thread_id == '') then
-        set_status('Paste the forum post link or ID first (Discord button in the event).');
-        return false;
+    local title = (trim(d.title) ~= '' and trim(d.title) or ev.name):sub(1, 100);
+    local key   = cfg.mode .. ':' .. title:lower();
+    local wid   = webhook_id(url);
+
+    local rec = cfg.posts[key];
+    if (type(rec) ~= 'table' or rec.webhook ~= wid) then rec = nil; end
+    local found = false;
+    if (rec == nil and forum and bot_token_ok(cfg.bot_token)) then
+        local thread, msgs = bot_find_post(url, title);
+        if (thread ~= nil) then
+            rec = { webhook = wid, thread = thread, channel = thread, msgs = msgs };
+            found = true;
+        end
+    end
+    if (rec == nil) then
+        rec = { webhook = wid, thread = '', channel = '', msgs = { } };
+    end
+    rec.title = title;
+    rec.msgs  = type(rec.msgs) == 'table' and rec.msgs or { };
+    rec.thread  = tostring(rec.thread or '');
+    rec.channel = tostring(rec.channel or '');
+
+    local function in_thread(u, first)
+        if (forum and rec.thread ~= '') then
+            return u .. (first and '?' or '&') .. 'thread_id=' .. rec.thread;
+        end
+        return u;
     end
 
-    local title = trim(d.title) ~= '' and trim(d.title) or ev.name;
-    if (d.target == 'new') then
-        title = ('%s - %s'):fmt(title, os.date('%Y-%m-%d %H:%M'));
-    end
-    title = title:sub(1, 100);
-
-    local thread  = (forum and d.target ~= 'new') and d.thread_id or '';
+    local old = rec.msgs[kind] or { };
+    local ids, edited, created = { }, 0, 0;
     local retried = false;
-    local posted  = { };   -- { channel_id, id }
     local i = 1;
     while (i <= #messages) do
-        local fields = { ('"username":"Event Tracker","content":%s'):fmt(json_string(messages[i])) };
-        local q = '?wait=true';
-        if (forum and thread == '') then
-            fields[#fields + 1] = '"thread_name":' .. json_string(title);
-            if (cfg.tag_id:match('^%d+$')) then
-                fields[#fields + 1] = ('"applied_tags":["%s"]'):fmt(cfg.tag_id);
-            end
-        elseif (forum) then
-            q = q .. '&thread_id=' .. thread;
-        end
-        local code, reply = http_request('POST', url .. q, '{' .. table.concat(fields, ',') .. '}', { ['Content-Type'] = 'application/json' });
-        if (code < 200 or code >= 300) then
-            local text, dcode = discord_error(code, reply);
-            -- The event's own post was deleted: start a new one once.
-            if (dcode == 10003 and forum and d.target == 'event' and i == 1 and not retried) then
-                retried = true;
-                d.thread_id = '';
-                d.pins = { };
-                thread = '';
-                save();
+        local content = json_string(messages[i]);
+        local done    = false;
+        local restart = false;
+        repeat
+
+        -- Edit the message that is already there.
+        if (old[i] ~= nil) then
+            local code, reply = http_request('PATCH', in_thread(('%s/messages/%s'):fmt(url, old[i]), true),
+                ('{"content":%s}'):fmt(content), { ['Content-Type'] = 'application/json' });
+            if (code >= 200 and code < 300) then
+                ids[i] = old[i];
+                edited = edited + 1;
+                done = true;
             else
+                local _, dcode = discord_error(code, reply);
+                if (dcode == 10003 and not retried) then
+                    retried = true;
+                    -- The post is gone: start over with a new post.
+                    rec.thread, rec.channel, rec.msgs, old, ids = '', '', { }, { }, { };
+                    restart = true;
+                    break;
+                end
+                -- Message deleted (or cannot be edited): post a new one below.
+            end
+        end
+
+        if (not done) then
+            local fields = { ('"username":"Event Tracker","content":%s'):fmt(content) };
+            if (forum and rec.thread == '') then
+                fields[#fields + 1] = '"thread_name":' .. json_string(title);
+                if (cfg.tag_id:match('^%d+$')) then
+                    fields[#fields + 1] = ('"applied_tags":["%s"]'):fmt(cfg.tag_id);
+                end
+            end
+            local code, reply = http_request('POST', in_thread(url .. '?wait=true', false),
+                '{' .. table.concat(fields, ',') .. '}', { ['Content-Type'] = 'application/json' });
+            if (code < 200 or code >= 300) then
+                local text, dcode = discord_error(code, reply);
+                if (dcode == 10003 and rec.thread ~= '' and not retried) then
+                    retried = true;
+                    rec.thread, rec.channel, rec.msgs, old, ids = '', '', { }, { }, { };
+                    restart = true;
+                    break;
+                end
                 set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, text));
                 return false;
             end
-        else
             local m = json_decode(reply) or { };
-            if (m.id ~= nil and m.channel_id ~= nil) then
-                posted[#posted + 1] = { channel = tostring(m.channel_id), id = tostring(m.id) };
-                if (forum and thread == '') then
-                    -- The new post's id is the channel the message landed in.
-                    thread = tostring(m.channel_id);
-                    if (d.target == 'event') then
-                        d.thread_id = thread;
-                        d.pins = { };
-                        save();
-                    end
-                end
+            if (m.id == nil) then
+                set_status('Discord did not return the message id.');
+                return false;
             end
+            ids[i] = tostring(m.id);
+            rec.channel = tostring(m.channel_id or rec.channel);
+            if (forum and rec.thread == '') then
+                -- A new post's id is the channel its first message landed in.
+                rec.thread = rec.channel;
+            end
+            created = created + 1;
+        end
+        until true;
+        if (restart) then
+            i, edited, created = 1, 0, 0;
+        else
             i = i + 1;
         end
     end
 
-    local text = ('Posted %s for "%s" to Discord (%d message%s).'):fmt(kind, ev.name, #messages, #messages == 1 and '' or 's');
+    -- The list got shorter: remove the parts that are no longer needed.
+    for j = #messages + 1, #old do
+        http_request('DELETE', in_thread(('%s/messages/%s'):fmt(url, old[j]), true), nil, { });
+    end
 
-    -- Pinning (bot token only).
+    rec.msgs[kind] = ids;
+    if (forum and rec.channel == '') then rec.channel = rec.thread; end
+    cfg.posts[key] = rec;
+    save();
+
+    local where = forum and ('post "%s"'):fmt(title) or 'the channel';
+    local text;
+    if (edited > 0 and created == 0) then
+        text = ('Updated %s in %s.'):fmt(kind, where);
+    elseif (edited > 0) then
+        text = ('Updated %s in %s (%d new part%s).'):fmt(kind, where, created, created == 1 and '' or 's');
+    else
+        text = ('Posted %s to %s.'):fmt(kind, where);
+    end
+    if (found) then text = text .. ' (Found the post on Discord.)'; end
+
+    -- Pinning (bot token only). Pinning a message that is already pinned does nothing.
     if (cfg.pin) then
-        if (trim(cfg.bot_token) == '') then
+        if (not bot_token_ok(cfg.bot_token)) then
             text = text .. ' Not pinned: no bot token set.';
-        elseif (#posted < #messages) then
-            text = text .. ' Not pinned: Discord did not return the message ids.';
+        elseif (rec.channel == '') then
+            text = text .. ' Not pinned: the channel is not known yet, post once more.';
         else
             local failed = nil;
-            for _, p in ipairs(posted) do
-                local ok, err = bot_pin('PUT', p.channel, p.id);
+            for _, id in ipairs(ids) do
+                local ok, err = bot_pin(rec.channel, id);
                 if (not ok) then failed = err; break; end
             end
-            if (failed ~= nil) then
-                text = text .. ' Pin failed: ' .. failed;
-            else
-                text = text .. ' Pinned.';
-                -- A new post every upload leaves the older posts' pins alone.
-                if (cfg.unpin_old and d.target ~= 'new') then
-                    for _, old in ipairs(d.pins[kind] or { }) do
-                        bot_pin('DELETE', old.channel, old.id);
-                    end
-                end
-                d.pins[kind] = posted;
-                save();
-            end
+            text = text .. (failed and (' Pin failed: ' .. failed) or ' Pinned.');
         end
     end
     set_status(text);
     return true;
-end
-
-local function bot_token_ok(t)
-    -- Bot tokens are three dot separated base64 parts.
-    return trim(t):match('^[%w_%-]+%.[%w_%-]+%.[%w_%-]+$') ~= nil;
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -1098,7 +1221,7 @@ local function draw_discord_settings()
         save();
     end
     if (cfg.mode == 'forum') then
-        imgui.TextColored(COLOR_GREY, 'Each event gets its own forum post by default. Change it per event with the Discord button.');
+        imgui.TextColored(COLOR_GREY, 'Uploads go into the forum post with the title you type in the event\'s Discord popup.');
         imgui.Text('Forum tag ID (only if the forum requires a tag):');
         imgui.SameLine();
         imgui.PushItemWidth(170);
@@ -1125,15 +1248,6 @@ local function draw_discord_settings()
         imgui.SetTooltip('A webhook cannot pin, so this uses a Discord bot.\nThe bot must be in the server with View Channel and Pin Messages.');
     end
     if (cfg.pin) then
-        imgui.SameLine();
-        local unpin = { cfg.unpin_old };
-        if (imgui.Checkbox('Unpin the previous update##dc_unpin', unpin)) then
-            cfg.unpin_old = unpin[1];
-            save();
-        end
-        if (imgui.IsItemHovered()) then
-            imgui.SetTooltip('Keeps only the newest points list and the newest dbox list pinned in each post.');
-        end
         imgui.TextColored(COLOR_GREY, 'Bot token (discord.com/developers > your app > Bot > Reset Token):');
         imgui.PushItemWidth(-90);
         imgui.InputText('##dc_token', ui.bot_token, 128, ImGuiInputTextFlags_Password);
@@ -2508,96 +2622,40 @@ end
 local dc_ui = {
     req   = false,
     title = { '' },
-    link  = { '' },
 };
 
+-- The Discord popup in an event: one post title field and the post buttons.
 local function draw_discord_popup(ev)
     local d = event_discord(ev);
     if (dc_ui.req) then
-        dc_ui.title[1] = d.title;
-        dc_ui.link[1]  = d.target == 'existing' and d.thread_id or '';
+        dc_ui.title[1] = d.title ~= '' and d.title or ev.name;
         imgui.OpenPopup('Discord##et_discord_event');
         dc_ui.req = false;
     end
     if (not imgui.BeginPopup('Discord##et_discord_event')) then
         return;
     end
-    local post = { d.post };
-    if (imgui.Checkbox('Post this event to Discord', post)) then
-        d.post = post[1];
+    local cfg = discord_cfg();
+    imgui.Text('Post title:');
+    imgui.SameLine();
+    imgui.PushItemWidth(300);
+    if (imgui.InputText('##dc_title', dc_ui.title, 100)) then
+        local t = trim(dc_ui.title[1]);
+        d.title = (t == ev.name) and '' or t;
         save();
     end
+    imgui.PopItemWidth();
 
-    if (discord_cfg().mode ~= 'forum') then
-        imgui.TextColored(COLOR_GREY, 'The webhook is set to a regular channel. Pick "Forum channel"');
-        imgui.TextColored(COLOR_GREY, 'in the Discord settings on the main screen for forum post options.');
-    elseif (d.post) then
-        imgui.Separator();
-        imgui.Text('Forum post:');
-        if (imgui.RadioButton('One post for this event (points and dbox updates are added to it)', d.target == 'event')) then
-            if (d.target ~= 'event') then d.thread_id = ''; d.pins = { }; end
-            d.target = 'event';
-            save();
-        end
-        if (imgui.RadioButton('Add to an existing post', d.target == 'existing')) then
-            if (d.target ~= 'existing') then d.thread_id = ''; d.pins = { }; end
-            d.target = 'existing';
-            dc_ui.link[1] = '';
-            save();
-        end
-        if (imgui.RadioButton('Start a new post every upload', d.target == 'new')) then
-            d.target = 'new';
-            d.thread_id = '';
-            d.pins = { };
-            save();
-        end
-
-        if (d.target == 'existing') then
-            imgui.Text('Post link or ID:');
-            imgui.SameLine();
-            imgui.PushItemWidth(300);
-            imgui.InputText('##dc_link', dc_ui.link, 128);
-            imgui.PopItemWidth();
-            imgui.SameLine();
-            if (imgui.Button('Set##dc_link_set')) then
-                local id = parse_thread_id(dc_ui.link[1]);
-                if (id == nil) then
-                    set_status('Right click the forum post > Copy Link, then paste it here.');
-                else
-                    d.thread_id = id;
-                    d.pins = { };
-                    dc_ui.link[1] = id;
-                    save();
-                end
-            end
-            imgui.TextColored(d.thread_id ~= '' and COLOR_GREEN or COLOR_GREY,
-                d.thread_id ~= '' and ('Posting into post %s.'):fmt(d.thread_id) or 'No post set yet.');
-        else
-            imgui.Text('Post title:');
-            imgui.SameLine();
-            imgui.PushItemWidth(300);
-            if (imgui.InputText('##dc_title', dc_ui.title, 100)) then
-                d.title = trim(dc_ui.title[1]);
-                save();
-            end
-            imgui.PopItemWidth();
-            if (imgui.IsItemHovered()) then
-                imgui.SetTooltip('Empty = the event name. "New post every upload" adds the date and time.');
-            end
-            if (d.target == 'event') then
-                if (d.thread_id ~= '') then
-                    imgui.TextColored(COLOR_GREEN, ('Posting into post %s.'):fmt(d.thread_id));
-                    imgui.SameLine();
-                    if (imgui.SmallButton('Start a new post next time')) then
-                        d.thread_id = '';
-                        d.pins = { };
-                        save();
-                    end
-                else
-                    imgui.TextColored(COLOR_GREY, 'The post is created on the first upload.');
-                end
-            end
-        end
+    local title = (trim(d.title) ~= '' and trim(d.title) or ev.name):sub(1, 100);
+    local rec = cfg.posts[cfg.mode .. ':' .. title:lower()];
+    if (type(rec) == 'table' and rec.webhook == webhook_id(trim(data.webhook))) then
+        imgui.TextColored(COLOR_GREEN, 'A post with this title exists: its messages will be updated.');
+    elseif (cfg.mode == 'forum' and bot_token_ok(cfg.bot_token)) then
+        imgui.TextColored(COLOR_GREY, 'Updates the forum post with this title, or makes a new post if there is none.');
+    elseif (cfg.mode == 'forum') then
+        imgui.TextColored(COLOR_GREY, 'No post with this title made from here yet: a new forum post will be made.');
+    else
+        imgui.TextColored(COLOR_GREY, 'Nothing posted under this title yet: new messages will be posted.');
     end
 
     imgui.Separator();

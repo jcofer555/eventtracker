@@ -106,18 +106,21 @@ One blacklist shared by every event (saved per character).
    This works for a regular text channel and for a forum channel.
 2. In the addon's main screen open **Discord**, paste the URL and press **Save URL**.
 3. Pick **Regular channel** or **Forum channel** to match the channel the webhook belongs to.
-4. Open an event and press **Discord**. The popup has **Post Points** and **Post Dbox**
+4. Open an event and press **Discord**. The popup has one field, **Post title** (starts as the event name),
+   and the **Post Points** and **Post Dbox** buttons
    (the Dbox Tracker tab also has a **Post to Discord** button, and `/et upload` works too).
    Long lists are split into several messages.
 
-Per event settings (the **Discord** button in the event):
-- **Post this event to Discord**: uncheck to never post this event (same as the checkbox on the main screen).
-- Forum channels only:
-  - **One post for this event** (default): the first upload creates a forum post named after the event
-    (or the title you type), and every later points or dbox update is added to that same post.
-    **Start a new post next time** forgets the post. If the post was deleted, a new one is made automatically.
-  - **Add to an existing post**: right click a forum post > Copy Link, paste it and press **Set**.
-  - **Start a new post every upload**: each upload makes its own post, titled with the date and time.
+How the title works:
+- If a post with that title already exists, the points message (or dbox message) in it is **edited in place**,
+  so the post always shows the current list. The first dbox upload adds a dbox message to the post.
+- If there is no post with that title, a new forum post with that title is made.
+- In a regular channel the title just groups the messages: the same title edits the same messages.
+- The addon remembers the posts it made. With a bot token set (see Pinning) it also searches the forum for a post
+  with that title, so posts made from another character or another PC are found too. Without a bot token a post
+  the addon does not remember gets a new post instead.
+- If the post or a message was deleted on Discord, a new one is made.
+- The checkbox in the **Discord** column of the main screen decides whether that event can be posted at all.
 - If the forum requires a tag, put the tag's ID in **Forum tag ID** (Developer Mode, right click the tag > Copy ID).
 
 ### Pinning
@@ -127,9 +130,8 @@ A webhook cannot pin messages, so pinning uses a Discord bot:
    **Pin Messages**. Open the link and add the bot to your server. Make sure it can see the channel or forum.
    (Since February 2026 Discord needs the Pin Messages permission; Manage Messages alone is not enough.)
 3. In the addon's **Discord** settings tick **Pin posted messages**, paste the token and press **Save Token**.
-- Every message the addon posts is then pinned in its channel or forum post.
-- **Unpin the previous update** keeps only the newest points list and the newest dbox list pinned.
-- The bot only makes the pin calls; it does not need to stay online and does not need any intents.
+- The points and dbox messages are pinned in their channel or forum post (edits keep the pin).
+- The addon calls Discord with the token directly (pins, and searching the forum for a title), so you do not need to host or run the bot.
 - The token is saved in plain text in the settings file below. Do not share that file.
 
 - The upload uses the HTTPS library bundled with Ashita, and falls back to Windows `curl.exe` if that is missing.
