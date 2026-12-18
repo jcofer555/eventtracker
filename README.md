@@ -95,13 +95,15 @@
 ## Dbox Tracker tab
 Counts items you take out of your delivery box, by who sent them (same packet reading as dboxtracker:
 it only reads what the server sends, never sends anything).
-- Every pickup is recorded once for your character and shared by all events. Each event's tab shows:
+- Only pickups from players who are in an event are recorded (once for your character, shared by all events).
+  Items from anyone else are ignored, with a chat line saying so. Each event's tab shows:
   - **Event players** first: senders who are on this event's player list.
-  - **Not in this event** in its own greyed section at the bottom: everyone else.
+  - **No longer in this event** in a greyed section at the bottom: players removed from the event keep
+    what they already sent (new items from them are not tracked unless they are in another event).
 - **Track item**: type an item name and press Track to only count those items for this event.
   With nothing tracked, every item shows. Click an item's `x` chip to stop tracking it (counts are kept).
 - Each row has `-` `+` `>>` (share in Say/Tell/Party/Linkshell/Linkshell2/Yell/Shout) and `x` (delete the row).
-- **Manual entry** adds or subtracts counts by hand.
+- **Manual entry** adds or subtracts counts by hand (the player must be in the open event).
 
 ## Blacklist tab
 One blacklist shared by every event (saved per character).

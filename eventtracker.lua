@@ -24,7 +24,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.15';
+addon.version = '1.16';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -2273,8 +2273,9 @@ end
 --  0x14 c16 From        (sender name; filled when the box lists its items, blank on Get)
 --  0x30 u16 ItemNo
 --  0x38 u32 Stack       (quantity)
--- Only reads packets the server already sends. Every item taken out is recorded; each
--- event's tab shows only the items that event tracks (or everything if it tracks none).
+-- Only reads packets the server already sends. Items are recorded only when the sender is a
+-- player in one of your events; each event's tab shows only the items that event tracks
+-- (or everything if it tracks none) from that event's players.
 ----------------------------------------------------------------------------------------------------
 local dbox_slots = { };   -- [slot] = { id, count, sender }
 -- Defined with the Discord uploads further down.
@@ -2342,9 +2343,25 @@ local function dbox_adjust(sender, name, delta)
     if (next(senders[sender]) == nil) then senders[sender] = nil; end
 end
 
+-- True when name is on the player list of any event (dbox only tracks event players).
+local function in_any_event(name)
+    local lname = (normalize_name(name) or trim(name or '')):lower();
+    if (lname == '') then return false; end
+    for _, ev in ipairs(data.events or { }) do
+        for _, p in ipairs(ev.players or { }) do
+            if (p.name:lower() == lname) then return true; end
+        end
+    end
+    return false;
+end
+
 local function dbox_record(sender, id, count)
     if (count == nil or count < 1) then count = 1; end
     local name = item_name(id);
+    if (not in_any_event(sender)) then
+        msg(('Delivery box: %s x%d from %s not tracked (not in an event).'):fmt(name, count, sender ~= '' and sender or 'Unknown'));
+        return;
+    end
     dbox_adjust(sender, name, count);
     save();
     msg(('Delivery box: %s x%d from %s.'):fmt(name, count, sender ~= '' and sender or 'Unknown'));
@@ -2395,10 +2412,12 @@ local function dbox_packet(e)
     end
 end
 
--- Senders with the items this event tracks, split into event players and everyone else.
+-- Senders with the items this event tracks: event players, and players removed from the
+-- event (their old counts are kept). Everyone else is left out.
 local function dbox_lists(ev)
-    local members = { };
+    local members, former = { }, { };
     for _, p in ipairs(ev.players) do members[p.name:lower()] = true; end
+    for _, p in ipairs(ev.removed or { }) do former[p.name:lower()] = true; end
     local track_all = next(ev.tracked) == nil;
     local inside, outside = { }, { };
     for sender, items in pairs((data.dbox or { }).senders or { }) do
@@ -2415,7 +2434,11 @@ local function dbox_lists(ev)
                 return a.name < b.name;
             end);
             local entry = { name = sender, items = list, total = total };
-            if (members[sender:lower()]) then inside[#inside + 1] = entry; else outside[#outside + 1] = entry; end
+            if (members[sender:lower()]) then
+                inside[#inside + 1] = entry;
+            elseif (former[sender:lower()]) then
+                outside[#outside + 1] = entry;
+            end
         end
     end
     local function by_total(a, b)
@@ -2536,6 +2559,8 @@ local function draw_dbox_tab(ev)
         if (imgui.Button('Add##dbx_add')) then
             if (from == nil or item == '') then
                 set_status('Enter a player name (letters only) and an item.');
+            elseif (find_player(ev, from) == nil) then
+                set_status(('%s is not in this event, add them on the Players tab first.'):fmt(from));
             else
                 dbox_adjust(from, canonical_item(item) or item, dbox_ui.man_cnt[1]);
                 save();
@@ -2566,10 +2591,10 @@ local function draw_dbox_tab(ev)
         end
         for _, s in ipairs(inside) do draw_dbox_sender(s, false); end
 
-        -- Senders who are not in this event, in their own section at the bottom.
+        -- Players removed from this event keep what they already sent, in a greyed section.
         if (#outside > 0) then
             imgui.Separator();
-            imgui.TextColored(COLOR_GREY, ('Not in this event: %d player(s)'):fmt(#outside));
+            imgui.TextColored(COLOR_GREY, ('No longer in this event: %d player(s)'):fmt(#outside));
             for _, s in ipairs(outside) do draw_dbox_sender(s, true); end
         end
     end
