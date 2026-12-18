@@ -12,6 +12,7 @@
 |---|---|
 | `/et` | Toggle the window (it starts hidden when the addon loads) |
 | `/et show` / `/et hide` | Show or hide the window |
+| `/et ontop` | Turn **Always on top** on or off |
 | `/et delay <seconds>` | Delay between queued invites (0.5 to 30, default 2) |
 | `/et upload [points\|dbox\|all]` | Post the open event's points list, dbox list, or both to Discord (default points) |
 | `/et at <Tab phrase>` | Teach the addon an auto-translate item or key item so you can type it as `{Name}` (phrases are built in) |
@@ -21,6 +22,15 @@
 - Click an event name to open it. The event view replaces the list in the same window; **< Back** returns.
 - The **Discord** checkbox on each event decides whether that event can be posted to Discord.
 - **Remove** asks "Sure?" and needs a second click within 3 seconds.
+- **Window** (collapsible, on the main screen):
+  - **Always on top** keeps the Event Tracker window in front of other addon windows (XIUI and others) and the
+    game menus. Other windows still come forward while you click or drag them, and it pauses while a popup or
+    dropdown of this addon is open.
+  - **Hide XIUI and other overlays while the window is open** (shown when Always on top is on, on by default):
+    XIUI draws on a layer that is always above every window, so the only way to keep it out of the way is to hide
+    it. It comes back as soon as you close the Event Tracker window.
+  - **Controller: B x3 closes the window** (on by default): on an Xbox controller, press B three times within
+    0.8 seconds to close the window. The presses still reach the game. `/et` opens it again.
 
 ## Players tab
 - **Add Player**: type a name and press Add Player (or Enter).

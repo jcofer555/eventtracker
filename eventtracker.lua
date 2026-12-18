@@ -24,7 +24,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.14';
+addon.version = '1.15';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -47,6 +47,11 @@ local default_settings = T{
     dbox         = T{ senders = T{ } },
     -- Blacklisted players, shared by all events: [lower name] = { name = 'Name', reason = '', added = 'YYYY-MM-DD' }
     blacklist    = T{ },
+    -- Window: keep in front of other addon windows (and hide XIUI-style overlays while open),
+    -- and close it with B pressed three times quickly on an Xbox controller.
+    on_top        = false,
+    hide_overlays = true,
+    pad_close     = true,
     -- events = { { name = 'Waking The Beast', parties = 1,
     --              players = { { name = 'Foo', points = 0, party = 1, leader = false }, ... } }, ... }
 };
@@ -66,6 +71,7 @@ local ui = {
     confirm     = { },      -- confirm-to-remove timers keyed by a string id
     status      = '',
     status_time = 0,
+    popup_seen  = false,    -- one of our popups or dropdowns was open last frame
 };
 
 -- Per event runtime state, keyed by the event table itself.
@@ -1222,6 +1228,40 @@ end
 ----------------------------------------------------------------------------------------------------
 -- Main window: event list
 ----------------------------------------------------------------------------------------------------
+local function draw_window_settings()
+    if (not imgui.CollapsingHeader('Window')) then
+        return;
+    end
+    local top = { data.on_top == true };
+    if (imgui.Checkbox('Always on top##et_ontop', top)) then
+        data.on_top = top[1];
+        save();
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Keeps the Event Tracker window in front of other addon windows (XIUI and others)\nand the game menus. Other windows still come forward while you click or drag them.');
+    end
+    if (top[1]) then
+        imgui.Indent(20);
+        local hide = { data.hide_overlays ~= false };
+        if (imgui.Checkbox('Hide XIUI and other overlays while the window is open##et_hideov', hide)) then
+            data.hide_overlays = hide[1];
+            save();
+        end
+        if (imgui.IsItemHovered()) then
+            imgui.SetTooltip('XIUI draws on a layer that is always above every window, so it can only be kept\nout of the way by hiding it. They come back as soon as you close this window.');
+        end
+        imgui.Unindent(20);
+    end
+    local pad = { data.pad_close ~= false };
+    if (imgui.Checkbox('Controller: B x3 closes the window##et_padclose', pad)) then
+        data.pad_close = pad[1];
+        save();
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('On an Xbox controller, press B three times quickly to close the Event Tracker window\n(the presses still reach the game). /et opens it again.');
+    end
+end
+
 local function draw_discord_settings()
     if (not imgui.CollapsingHeader('Discord')) then
         return;
@@ -1331,6 +1371,7 @@ local function draw_event_list()
         end
     end
 
+    draw_window_settings();
     draw_discord_settings();
     imgui.Separator();
 
@@ -1737,6 +1778,7 @@ local function draw_share_message()
         end
         imgui.PushItemWidth(170);
         if (imgui.BeginCombo('##share_at_cat', cat_label)) then
+            ui.popup_seen = true;
             if (imgui.Selectable('All categories', share.at_cat == nil)) then share.at_cat = nil; end
             for i, c in ipairs(cat_list) do
                 imgui.PushID(('share_at_cat_%d'):fmt(i));
@@ -1793,6 +1835,7 @@ local function draw_share_popup(ev, st)
     if (not imgui.BeginPopup('Share Points##et_share')) then
         return;
     end
+    ui.popup_seen = true;
     local lines = share_lines(ev, st);
     imgui.Text(('Share points for %d selected player(s)'):fmt(count_selected(ev, st.sel_pts)));
     for _, l in ipairs(lines) do
@@ -2432,6 +2475,7 @@ local function draw_dbox_share_popup()
     if (not imgui.BeginPopup('Share##et_dbox_share')) then
         return;
     end
+    ui.popup_seen = true;
     local sh = dbox_ui.share;
     if (sh ~= nil) then
         local line = chat_safe(('Delivery box: %s x%d from %s'):fmt(sh.name, sh.count, sh.sender));
@@ -2848,6 +2892,7 @@ local function draw_discord_popup(ev)
     if (not imgui.BeginPopup('Discord##et_discord_event')) then
         return;
     end
+    ui.popup_seen = true;
     local cfg = discord_cfg();
     imgui.Text('Post title:');
     imgui.SameLine();
@@ -2983,9 +3028,56 @@ settings.register('settings', 'eventtracker_settings_update', function (s)
     end
 end);
 
+-- "Always on top": the window asks imgui to put it in front every frame, so it stays above other
+-- addons' windows. Skipped while the mouse is held, any widget is in use or one of our popups or
+-- dropdowns is open (focusing the window would close them), so other windows can still be clicked,
+-- dragged and typed into.
+local function keep_on_top()
+    local popup = ui.popup_seen;
+    ui.popup_seen = false;
+    if (data.on_top ~= true or popup or imgui.SetNextWindowFocus == nil) then
+        return;
+    end
+    if (imgui.IsMouseDown(0) or imgui.IsMouseDown(1)) then
+        return;
+    end
+    if (imgui.IsAnyItemActive ~= nil and imgui.IsAnyItemActive()) then
+        return;
+    end
+    imgui.SetNextWindowFocus();
+end
+
+-- XIUI and similar addons draw on imgui's foreground layer, which is always above every window,
+-- so no window can be put in front of them. With Always on top and "Hide other overlays" on,
+-- Ashita's on-screen objects are hidden while the window is open (XIUI hides itself when they
+-- are, the same way the autohide addon works) and shown again when it closes.
+-- Only undoes what this addon did.
+local overlays_hidden = false;
+local function set_overlays_hidden(hide)
+    if (overlays_hidden == hide) then
+        return;
+    end
+    local fm = AshitaCore:GetFontManager();
+    local pm = AshitaCore:GetPrimitiveManager();
+    local ok = pcall(function ()
+        if (fm.SetVisible ~= nil) then fm:SetVisible(not hide); else fm:SetHideObjects(hide); end
+    end);
+    pcall(function ()
+        if (pm.SetVisible ~= nil) then pm:SetVisible(not hide); else pm:SetHideObjects(hide); end
+    end);
+    if (ok) then
+        overlays_hidden = hide;
+    end
+end
+
 ashita.events.register('d3d_present', 'eventtracker_present', function ()
     process_invites();
     poll_capture(ui.current and data.events[ui.current] or nil);
+
+    local want_hidden = (data.on_top == true and data.hide_overlays ~= false and ui.is_open[1] and not capture.hidden) or false;
+    if (want_hidden or overlays_hidden) then
+        pcall(set_overlays_hidden, want_hidden);
+    end
 
     if (not ui.is_open[1] or capture.hidden) then
         return;
@@ -2993,6 +3085,7 @@ ashita.events.register('d3d_present', 'eventtracker_present', function ()
 
     imgui.SetNextWindowSize({ 580, 520 }, ImGuiCond_FirstUseEver);
     imgui.SetNextWindowSizeConstraints({ 480, 260 }, { 1600, 1600 });
+    keep_on_top();
     if (imgui.Begin('Event Tracker', ui.is_open, ImGuiWindowFlags_NoCollapse)) then
         -- Status line on top so the tables below can fill the rest of the window.
         if (#ui.status > 0 and (os.clock() - ui.status_time) < 6.0) then
@@ -3008,6 +3101,30 @@ ashita.events.register('d3d_present', 'eventtracker_present', function ()
         end
     end
     imgui.End();
+end);
+
+-- Xbox controller: pressing B three times quickly (within 0.8 seconds) closes the window.
+-- B is button 13 as Ashita v4 reports it (same as the user's infoexporter addon and tCrossBar's
+-- Xbox layout). The presses still reach the game. Can be turned off under Window.
+local pad_b = { down = false, presses = { } };
+ashita.events.register('xinput_button', 'eventtracker_pad_cb', function (e)
+    if (e.button ~= 13 or data.pad_close == false) then
+        return;
+    end
+    local down = (e.state == 1);
+    if (down and not pad_b.down) then
+        local now, keep = os.clock(), { };
+        for _, t in ipairs(pad_b.presses) do
+            if (now - t <= 0.8) then keep[#keep + 1] = t; end
+        end
+        keep[#keep + 1] = now;
+        if (#keep >= 3) then
+            keep = { };
+            ui.is_open[1] = false;
+        end
+        pad_b.presses = keep;
+    end
+    pad_b.down = down;
 end);
 
 ashita.events.register('command', 'eventtracker_command', function (e)
@@ -3027,6 +3144,10 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         ui.is_open[1] = true;
     elseif (sub == 'hide') then
         ui.is_open[1] = false;
+    elseif (sub == 'ontop') then
+        data.on_top = not (data.on_top == true);
+        save();
+        msg(data.on_top and 'Always on top is on.' or 'Always on top is off.');
     elseif (sub == 'delay' and #args >= 3) then
         local d = tonumber(args[3]);
         if (d == nil or d < 0.5 or d > 30) then
@@ -3066,7 +3187,7 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         end
         msg(ui.status);
     else
-        msg('/et - toggle window | /et show | /et hide | /et delay <seconds> | /et upload [points|dbox|all] | /et at <Tab phrase>');
+        msg('/et - toggle window | /et show | /et hide | /et ontop | /et delay <seconds> | /et upload [points|dbox|all] | /et at <Tab phrase>');
     end
 end);
 
@@ -3075,6 +3196,9 @@ ashita.events.register('load', 'eventtracker_load', function ()
 end);
 
 ashita.events.register('unload', 'eventtracker_unload', function ()
+    if (overlays_hidden) then
+        pcall(set_overlays_hidden, false);
+    end
     save();
     at.save();
 end);
