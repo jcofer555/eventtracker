@@ -24,7 +24,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'Jonathan';
-addon.version = '1.16';
+addon.version = '1.17';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -52,6 +52,7 @@ local default_settings = T{
     on_top        = false,
     hide_overlays = true,
     pad_close     = true,
+    esc_close     = true,
     -- events = { { name = 'Waking The Beast', parties = 1,
     --              players = { { name = 'Foo', points = 0, party = 1, leader = false }, ... } }, ... }
 };
@@ -1259,6 +1260,14 @@ local function draw_window_settings()
     end
     if (imgui.IsItemHovered()) then
         imgui.SetTooltip('On an Xbox controller, press B three times quickly to close the Event Tracker window\n(the presses still reach the game). /et opens it again.');
+    end
+    local esc = { data.esc_close ~= false };
+    if (imgui.Checkbox('Keyboard: Esc x3 closes the window##et_escclose', esc)) then
+        data.esc_close = esc[1];
+        save();
+    end
+    if (imgui.IsItemHovered()) then
+        imgui.SetTooltip('Press Esc three times quickly to close the Event Tracker window\n(the presses still reach the game). /et opens it again.');
     end
 end
 
@@ -3128,28 +3137,51 @@ ashita.events.register('d3d_present', 'eventtracker_present', function ()
     imgui.End();
 end);
 
--- Xbox controller: pressing B three times quickly (within 0.8 seconds) closes the window.
--- B is button 13 as Ashita v4 reports it (same as the user's infoexporter addon and tCrossBar's
--- Xbox layout). The presses still reach the game. Can be turned off under Window.
+-- Pressing a button three times quickly (within 0.8 seconds) closes the window. Returns true on
+-- the third press. Only presses count (holding a key down or letting go does not).
+local function triple_press(t)
+    local now, keep = os.clock(), { };
+    for _, p in ipairs(t.presses) do
+        if (now - p <= 0.8) then keep[#keep + 1] = p; end
+    end
+    keep[#keep + 1] = now;
+    if (#keep >= 3) then
+        t.presses = { };
+        ui.is_open[1] = false;
+        return true;
+    end
+    t.presses = keep;
+    return false;
+end
+
+-- Xbox controller: B three times quickly closes the window. B is button 13 as Ashita v4 reports
+-- it (same as the user's infoexporter addon and tCrossBar's Xbox layout). The presses still reach
+-- the game. Can be turned off under Window.
 local pad_b = { down = false, presses = { } };
 ashita.events.register('xinput_button', 'eventtracker_pad_cb', function (e)
     if (e.button ~= 13 or data.pad_close == false) then
         return;
     end
     local down = (e.state == 1);
-    if (down and not pad_b.down) then
-        local now, keep = os.clock(), { };
-        for _, t in ipairs(pad_b.presses) do
-            if (now - t <= 0.8) then keep[#keep + 1] = t; end
-        end
-        keep[#keep + 1] = now;
-        if (#keep >= 3) then
-            keep = { };
-            ui.is_open[1] = false;
-        end
-        pad_b.presses = keep;
+    if (down and not pad_b.down and ui.is_open[1]) then
+        triple_press(pad_b);
     end
     pad_b.down = down;
+end);
+
+-- Keyboard: Esc three times quickly closes the window. lparam bit 31 is set when the key is let go
+-- and bit 30 when it was already down (key repeat while held), so only fresh presses count. The
+-- presses still reach the game. Can be turned off under Window.
+local VK_ESCAPE = 0x1B;
+local esc_key = { presses = { } };
+ashita.events.register('key', 'eventtracker_key_cb', function (e)
+    if (e.wparam ~= VK_ESCAPE or data.esc_close == false or not ui.is_open[1]) then
+        return;
+    end
+    if (bit.band(e.lparam, 0xC0000000) ~= 0) then
+        return;
+    end
+    triple_press(esc_key);
 end);
 
 ashita.events.register('command', 'eventtracker_command', function (e)

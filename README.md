@@ -31,6 +31,8 @@
     it. It comes back as soon as you close the Event Tracker window.
   - **Controller: B x3 closes the window** (on by default): on an Xbox controller, press B three times within
     0.8 seconds to close the window. The presses still reach the game. `/et` opens it again.
+  - **Keyboard: Esc x3 closes the window** (on by default): press Esc three times within 0.8 seconds to close
+    the window. The presses still reach the game. `/et` opens it again.
 
 ## Players tab
 - **Add Player**: type a name and press Add Player (or Enter).
