@@ -1,7 +1,7 @@
 # EventTracker (Ashita v4 addon for HorizonXI)
 
 ## Install
-1. Copy the `eventtracker` folder (`eventtracker.lua`, `at.lua`, `atlist.lua` and `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
+1. Copy the `eventtracker` folder (`eventtracker.lua`, `knownevents.lua`, `at.lua`, `atlist.lua` and `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
    `HorizonXI\Game\addons\eventtracker\eventtracker.lua`.
 2. In game: `/addon load eventtracker`
 3. To load it every time, add `/addon load eventtracker` to
@@ -18,14 +18,17 @@
 | `/et at <Tab phrase>` | Teach the addon an auto-translate item or key item so you can type it as `{Name}` (phrases are built in) |
 
 ## Main window
-- Type an event name (for example `Waking The Beast`) and press **Add Event** or Enter.
+- **Known event**: pick an event from the HorizonXI wiki list (or **Custom**), or type an event name (for
+  example `Waking The Beast`), then press **Add Event** or Enter. A name that matches a known event gets its
+  wiki info, drop list and key item / pop item list (see **Known events** below).
 - Click an event name to open it. The event view replaces the list in the same window; **< Back** returns.
 - The **Discord** checkbox on each event decides whether that event can be posted to Discord.
 - **Remove** asks "Sure?" and needs a second click within 3 seconds.
 - **Window** (collapsible, on the main screen):
   - **Always on top** keeps the Event Tracker window in front of other addon windows (XIUI and others) and the
     game menus. Other windows still come forward while you click or drag them, and it pauses while a popup or
-    dropdown of this addon is open.
+    dropdown of this addon is open. Since 1.18 it also leaves the window alone while the mouse is over it,
+    while it already has focus and for half a second after any click, so its own buttons always take clicks.
   - **Hide XIUI and other overlays while the window is open** (shown when Always on top is on, on by default):
     XIUI draws on a layer that is always above every window, so the only way to keep it out of the way is to hide
     it. It comes back as soon as you close the Event Tracker window.
@@ -52,11 +55,13 @@
 - **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
 - **Add Target** (your current player target), **Add Party** (everyone in your party/alliance).
 - Each row has a checkbox and action buttons, in this order:
+  - **Msg**: opens a small box to send them a `/tell` (with your chat templates to pick from).
   - **Invite**: invite to your party (`/pcmd add`). Hidden once they are in your party/alliance.
-    Party 2/3 members who are not leaders show "by lead" instead.
+    Members of a party whose marked leader is someone else show "by lead" instead; a party 2/3 with no
+    leader shows "no lead".
   - **Leave**: only for people in your party/alliance. Removes them from your party (`/pcmd kick`); for a
     party 2/3 leader it removes their party from the alliance (`/acmd kick`).
-  - **Make**: only on players marked as leader. Forms an alliance with their party (`/acmd add`).
+  - **Make**: only on players marked as leader of another party. Forms an alliance with their party (`/acmd add`).
   - **Lead**: for someone in your party, passes party leader to them (`/pcmd leader`). For a party 2/3
     leader in your alliance, passes alliance leader to them (`/acmd leader`).
   - **Remove**: removes them from this event list.
@@ -66,15 +71,18 @@
 - Green name = in your party/alliance. Gold "(invited)" = invite sent and not answered yet. The mark clears by itself when they join, decline
   (or the invite fails), or after 90 seconds. **Reset Invited** clears all marks.
 
-### Alliances (2 or 3 parties)
-- Set **Parties [- N +]** to 2 or 3. New columns appear: **Party** (click P1/P2/P3 to cycle) and **Lead**.
-- Party 1 is your party and counts you as one of its 6. Tick **Lead** for one player in party 2 and 3.
-- **Auto Split** fills party 1, then 2, then 3 in list order and makes the first player of party 2/3 the leader.
+### Party leaders and alliances (2 or 3 parties)
+- Every party works the same way, party 1 included: you are **not** assumed to be anyone's leader. Tick
+  **Lead** for the leader of each party (one per party). Leave it empty in your own party if you lead it.
+- Your party is the one you are listed in (party 1 if you are not on the list).
+- Set **Parties [- N +]** to 2 or 3 to get the **Party** column (click P1/P2/P3 to cycle).
+- **Auto Split** fills party 1, then 2, then 3 in list order (6 each). It does not pick leaders for you.
 - **Move selected to Party N** moves the checked players.
 - The party line shows live counts from the game plus your plan, e.g. `P1: 1/6 (planned 4)`.
-- Invites: party 1 players get `/pcmd add`. Party 2/3 leaders get `/acmd add`, which brings their party into
-  your alliance. Other party 2/3 members show "by lead", because only their leader can invite them.
-- **Tell Leaders** sends each party 2/3 leader a `/tell` listing who they should invite.
+- Invites: members of your party get `/pcmd add` when it has no marked leader or you are its leader.
+  Leaders of other parties get `/acmd add`, which brings their party into your alliance. Members of a party
+  whose leader is someone else show "by lead", because their leader invites them.
+- **Tell Leaders** sends each marked party leader (other than you) a `/tell` listing who they should invite.
 
 ## Points tab
 - **Amount [- N +]**: use the buttons, or click the number and type one.
@@ -92,7 +100,38 @@
 - Removing a player (any remove button) keeps their points. They are listed at the bottom under
   **Removed players (points kept)**. **Add Back** puts them back in the event with their points (adding the same
   name again does this too). **Forget** deletes them and their points.
+- **Select Party/Alliance** checks exactly the players on the list who are in your party or alliance right
+  now, so you can give them points in one click.
+- Each name has a **Msg** button to send them a `/tell`.
 - **Sort by points** changes the display order only. **Reset All Points** needs a confirm click.
+
+## Known events (Info, Drops and key item tabs)
+`knownevents.lua` holds 24 events from the [HorizonXI wiki](https://horizonffxi.wiki): Waking the Beast,
+Divine Might, Kirin and the four gods, Fafnir, Nidhogg, Adamantoise, Aspidochelone, Behemoth, King Behemoth,
+Tiamat, Jormungand, Vrtra, Simurgh, Serket, King Arthro, the four Sea Jailers and Absolute Virtue. Edit that
+file to add more.
+- **Info** tab: how to get there or spawn it, limits, Horizon changes, rewards and the wiki link
+  (**Copy link**), plus a notes box. A custom event can pick **Use info from** to take a known event's lists.
+- **Drops** tab: the event's drop list with drop rates. **Got it** records which player got an item; names
+  show next to the item (right-click one to remove it). When the game prints `<player> obtains <item>.` for a
+  player in the event and the item is on the list, it is recorded by itself (turn off with the checkbox).
+  **Add item** adds your own items. **By player** lists what each player has received. **Share in chat**
+  posts who got what.
+- **Key items / Pop items** tab (for example **Eyes** for Waking the Beast): a checkbox grid of who has which
+  key item or pop item, with totals. **Check Mine** fills in your own from the game. **Share Missing** posts
+  who still needs each one. You can add or remove entries.
+
+## Chat, ready check and sync (buttons at the top of an event)
+- **Chat**: templated messages for party chat, one click each (**Send**). Pick another channel at the top
+  (party chat reaches your whole alliance). `%event%` becomes the event name and auto-translate tags like
+  `{Thank you.}` work. Templates can be edited, deleted and added.
+- **Ready Check**: FFXI has no built-in ready check, so the addon asks in party chat for `r` (ready) or `n`
+  (not ready) and reads the answers. Each name gets **[ready]**, **[not ready]** or **[?]**, and a line shows
+  the counts with **Remind** (asks the ones who have not answered), **Mark me ready** and **End**.
+- **Sync**: sends the event (players, points, parties, leaders, drops and key items) to another player who
+  has EventTracker 1.18 or newer. It goes as several `/tell` lines (2 seconds apart) that both addons hide from
+  the chat log. The other player sees the offer at the top of their window and picks **Import** (or
+  **Replace Mine** / **Keep Both** when they have an event with the same name) or **Ignore**.
 
 ## Dbox Tracker tab
 Counts items you take out of your delivery box, by who sent them (same packet reading as dboxtracker:
@@ -127,8 +166,8 @@ One blacklist shared by every event (saved per character).
    and the **Post Points**, **Post Dbox** and **Post Both** buttons
    (the Dbox Tracker tab also has a **Post to Discord** button, and `/et upload` works too).
    Long lists are split into several messages.
-   Messages are Discord embeds: a gold **Points** card (players ranked, medals for the top three, party and
-   leader star in an alliance, player count and total) and a blue **Delivery Box** card (one box per event player
+   Messages are Discord embeds: a gold **Points** card (players ranked, medals for the top three, player
+   count and total; parties are not shown) and a blue **Delivery Box** card (one box per event player
    with their items; senders not in the event are left out). The footer shows the event name and the time of the last update.
 
 How the title works:
