@@ -4448,6 +4448,20 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         for _, n in ipairs(found) do
             msg(('Learned {%s}. Type {%s} in a share message to use it.'):fmt(n, n));
         end
+    elseif (sub == 'add') then
+        -- /et add <name>: adds a player to the open event, same as the Add Player button.
+        local ev = ui.current and data.events[ui.current];
+        if (ev == nil) then
+            msg('Open an event first, then run /et add <name>.');
+            return;
+        end
+        if (#args < 3) then
+            msg('Usage: /et add <name>');
+            return;
+        end
+        fix_event(ev);
+        add_player(ev, table.concat(args, ' ', 3));
+        msg(ui.status);
     elseif (sub == 'upload') then
         local ev = ui.current and data.events[ui.current];
         if (ev == nil) then
