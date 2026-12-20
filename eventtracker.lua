@@ -28,7 +28,7 @@
 --]]
 
 addon.name    = 'eventtracker';
-addon.author  = 'Jonathan';
+addon.author  = 'jcofer555';
 addon.version = '1.18';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
