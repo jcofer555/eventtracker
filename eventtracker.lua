@@ -36,6 +36,7 @@ addon.link    = '';
 require('common');
 local chat     = require('chat');
 local imgui    = require('imgui');
+require('winsnap').install('eventtracker'); -- snap windows to the other addons' windows
 local settings = require('settings');
 local at       = require('at');   -- auto-translate {Phrase} tags (at.lua + atlist.lua)
 -- Known events with info, drops and key items from the HorizonXI wiki (knownevents.lua).

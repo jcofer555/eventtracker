@@ -216,3 +216,6 @@ This works the same way as in the xmacro addon and uses the same phrase list.
 ## Where data is saved
 `HorizonXI\Game\config\addons\eventtracker\<Character>_<id>\settings.lua`
 Events are saved per character.
+
+## Window snapping
+While you drag a window, its edges snap to the edges of other windows within 10 pixels: this addon's own windows, the windows of jcofer555's other addons that have it (eventtracker, mapnotes, xmacro, infomanager), and the edges of the screen. Side by side windows also line up their tops or bottoms, and stacked windows line up their left or right sides. It lives in `winsnap.lua`, which is the same file in each of those addons.
