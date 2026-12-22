@@ -11,7 +11,7 @@
 *   - Known events from the HorizonXI wiki (knownevents.lua): pick one when adding an event (or
 *     type its name) to get an Info tab, a Drops tab (who got which drop, also recorded from
 *     "obtains" messages) and a key item / pop item tab (who has which, e.g. the six Eyes).
-*   - Msg buttons next to names (/tell), party chat templates (Chat), chat ready check, and Sync
+*   - Msg buttons next to names (/tell), party chat templates (Chat), and Sync
 *     (send an event to another player who has EventTracker, through hidden /tell lines).
 *   - Post an event's points list and dbox list to Discord through a webhook, to a regular
 *     channel or a forum channel. Uploads go under a post title: if that post exists its
@@ -29,7 +29,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'jcofer555';
-addon.version = '1.19';
+addon.version = '1.20';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -82,7 +82,7 @@ local default_settings = T{
         'Thanks for coming everyone! Good job!',
         'Please leave the party when you are done.',
     },
-    -- Party chat channel for templates and ready checks: index into the chat channel list.
+    -- Party chat channel for templates: index into the chat channel list.
     chat_mode     = 3,
     -- events = { { name = 'Waking The Beast', parties = 1,
     --              players = { { name = 'Foo', points = 0, party = 1, leader = false }, ... } }, ... }
@@ -107,7 +107,7 @@ local ui = {
 };
 
 -- Defined further down, used by earlier functions.
-local open_tell, draw_ready_mark, draw_known_combo;
+local open_tell, draw_known_combo;
 
 -- Per event runtime state, keyed by the event table itself.
 local event_state = setmetatable({ }, { __mode = 'k' });
@@ -1972,9 +1972,9 @@ local function draw_share_popup(ev, st)
 end
 
 ----------------------------------------------------------------------------------------------------
--- Chat tools: /tell popup (Msg buttons), party chat templates, ready check
+-- Chat tools: /tell popup (Msg buttons), party chat templates
 ----------------------------------------------------------------------------------------------------
--- Channel for templates and ready checks (no Tell).
+-- Channel for templates (no Tell).
 local function chat_mode()
     local m = SHARE_MODES[tonumber(data.chat_mode) or 3];
     if (m == nil or m.label == 'Tell') then m = SHARE_MODES[3]; end
@@ -2150,108 +2150,6 @@ local function draw_templates_popup(ev)
     imgui.EndPopup();
 end
 
--- Ready check. FFXI has no built-in ready check, so it is done in chat: a line asks everyone to
--- answer r (ready) or n (not ready) in party chat, and the answers are read from incoming party
--- messages (packet 0x017) and your own outgoing ones (packet 0x0B5).
-local rc = { active = false, ev = nil, started = 0, answers = { } };   -- answers[lower name] = 'ready' | 'not'
-
-rc.READY_WORDS = { 'r', 'rdy', 'ready', 'y', 'yes', 'yep', 'yup', '+', '+1', 'k', 'ok', 'go', 'ready!', 'r!' };
-rc.NOT_WORDS   = { 'n', 'no', 'nr', 'not ready', 'wait', 'sec', '1 sec', '1sec', 'brb', 'nope', 'hold', 'not yet', 'w8' };
-
-function rc.ready_answer(text)
-    local t = trim(tostring(text):gsub('[%c]', '')):lower():gsub('[%.!]+$', '');
-    for _, w in ipairs(rc.NOT_WORDS) do
-        if (t == w or t:find('^' .. w:gsub('%p', '%%%0') .. '%f[%W]') ~= nil) then return 'not'; end
-    end
-    for _, w in ipairs(rc.READY_WORDS) do
-        if (t == w) then return 'ready'; end
-    end
-    if (t:find('^ready%f[%W]') or t:find('^rdy%f[%W]')) then return 'ready'; end
-    return nil;
-end
-
-function rc.ready_heard(name, text)
-    if (not rc.active or name == nil or name == '') then return; end
-    local a = rc.ready_answer(text);
-    if (a ~= nil) then
-        rc.answers[name:lower()] = a;
-    end
-end
-
--- Players asked in a ready check: event players in your party/alliance (everyone on the list
--- when none of them are in it yet).
-function rc.ready_players(ev)
-    local in_alliance = alliance_names();
-    local list, all = { }, { };
-    for _, p in ipairs(ev.players) do
-        all[#all + 1] = p.name;
-        if (in_alliance[p.name:lower()]) then list[#list + 1] = p.name; end
-    end
-    return (#list > 0) and list or all;
-end
-
-function rc.start_ready_check(ev)
-    local m = chat_mode();
-    rc.active, rc.ev, rc.started, rc.answers = true, ev, os.clock(), { };
-    queue_chat(m.cmd, ('Ready check for %s! Type r if ready or n if not.'):fmt(ev.name));
-    set_status(('Ready check sent in %s. Answers show next to names.'):fmt(m.label));
-end
-
-draw_ready_mark = function (name)
-    if (not rc.active) then return; end
-    local a = rc.answers[name:lower()];
-    imgui.SameLine();
-    if (a == 'ready') then
-        imgui.TextColored(COLOR_GREEN, '[ready]');
-    elseif (a == 'not') then
-        imgui.TextColored(COLOR_RED, '[not ready]');
-    else
-        imgui.TextColored(COLOR_GREY, '[?]');
-    end
-end
-
-function rc.draw_ready_panel(ev)
-    if (not rc.active or rc.ev ~= ev) then return; end
-    local names = rc.ready_players(ev);
-    local ready, notr, none = { }, { }, { };
-    for _, n in ipairs(names) do
-        local a = rc.answers[n:lower()];
-        if (a == 'ready') then ready[#ready + 1] = n;
-        elseif (a == 'not') then notr[#notr + 1] = n;
-        else none[#none + 1] = n; end
-    end
-    local secs = math.floor(os.clock() - rc.started);
-    imgui.TextColored(COLOR_GOLD, ('Ready check %d:%02d'):fmt(math.floor(secs / 60), secs % 60));
-    imgui.SameLine();
-    imgui.TextColored(COLOR_GREEN, ('Ready %d'):fmt(#ready));
-    imgui.SameLine();
-    imgui.TextColored(COLOR_RED, ('Not ready %d'):fmt(#notr));
-    imgui.SameLine();
-    imgui.TextColored(COLOR_GREY, ('No answer %d'):fmt(#none));
-    if (imgui.IsItemHovered() and #none > 0) then
-        imgui.SetTooltip(table.concat(none, ', '));
-    end
-    imgui.SameLine();
-    if (#none + #notr > 0 and imgui.SmallButton('Remind')) then
-        local wait = { };
-        for _, n in ipairs(notr) do wait[#wait + 1] = n; end
-        for _, n in ipairs(none) do wait[#wait + 1] = n; end
-        queue_chat(chat_mode().cmd, 'Still waiting on: ' .. table.concat(wait, ', ') .. '. Type r when ready.');
-    end
-    if (#none + #notr == 0 and #ready > 0) then
-        imgui.TextColored(COLOR_GREEN, 'Everyone is ready!');
-    end
-    imgui.SameLine();
-    if (imgui.SmallButton('Mark me ready')) then
-        local me = self_name();
-        if (me ~= nil) then rc.answers[me:lower()] = 'ready'; end
-    end
-    imgui.SameLine();
-    if (imgui.SmallButton('End##rc_end')) then
-        rc.active = false;
-    end
-end
-
 local function draw_players_tab(ev, st)
     draw_add_players(ev, st);
     imgui.Separator();
@@ -2381,7 +2279,6 @@ local function draw_players_tab(ev, st)
             else
                 imgui.Text(p.name);
             end
-            draw_ready_mark(p.name);
             if (alliance) then
                 imgui.TableNextColumn();
                 -- Click to cycle the party number.
@@ -4117,13 +4014,6 @@ local function draw_event_view()
         imgui.SetTooltip('Templated messages for party chat (or another channel), one click to send.');
     end
     imgui.SameLine();
-    if (imgui.Button('Ready Check')) then
-        rc.start_ready_check(ev);
-    end
-    if (imgui.IsItemHovered()) then
-        imgui.SetTooltip(('Asks everyone in %s to type r (ready) or n (not ready) and shows the answers next to names.'):fmt(chat_mode().label));
-    end
-    imgui.SameLine();
     if (imgui.Button('Sync')) then
         sync.req = true;
     end
@@ -4133,7 +4023,6 @@ local function draw_event_view()
     draw_templates_popup(ev);
     sync.draw_sync_popup(ev);
     draw_tell_popup(ev);
-    rc.draw_ready_panel(ev);
 
     if (imgui.BeginTabBar('##event_tabs', ImGuiTabBarFlags_None)) then
         if (imgui.BeginTabItem('Players')) then
@@ -4203,7 +4092,6 @@ local function chat_packet(e)
         end
         return;
     end
-    rc.ready_heard(from, text);
 end
 
 ashita.events.register('packet_in', 'eventtracker_packet_in', function (e)
@@ -4226,20 +4114,6 @@ ashita.events.register('packet_in', 'eventtracker_packet_in', function (e)
     if (INVITE_FAIL[mes] ~= nil) then
         invite_answered(INVITE_FAIL[mes]);
     end
-end);
-
--- Your own chat (packet 0x0B5: 0x04 u8 Kind, 0x06 message) counts as your ready check answer.
-ashita.events.register('packet_out', 'eventtracker_packet_out', function (e)
-    if (e.id ~= 0x00B5 or not rc.active) then
-        return;
-    end
-    pcall(function ()
-        local d = e.data;
-        local kind = struct.unpack('B', d, 0x04 + 1);
-        if (kind ~= CHAT_KIND_TELL) then
-            rc.ready_heard(self_name(), cstr(d, 0x06, #d - 0x06));
-        end
-    end);
 end);
 
 -- Chat log lines: hide the echo of sync tells you send, and record "obtains" drops.

@@ -121,13 +121,10 @@ file to add more.
   key item or pop item, with totals. **Check Mine** fills in your own from the game. **Share Missing** posts
   who still needs each one. You can add or remove entries.
 
-## Chat, ready check and sync (buttons at the top of an event)
+## Chat and sync (buttons at the top of an event)
 - **Chat**: templated messages for party chat, one click each (**Send**). Pick another channel at the top
   (party chat reaches your whole alliance). `%event%` becomes the event name and auto-translate tags like
   `{Thank you.}` work. Templates can be edited, deleted and added.
-- **Ready Check**: FFXI has no built-in ready check, so the addon asks in party chat for `r` (ready) or `n`
-  (not ready) and reads the answers. Each name gets **[ready]**, **[not ready]** or **[?]**, and a line shows
-  the counts with **Remind** (asks the ones who have not answered), **Mark me ready** and **End**.
 - **Sync**: sends the event (players, points, parties, leaders, drops and key items) to another player who
   has EventTracker 1.18 or newer. It goes as several `/tell` lines (2 seconds apart) that both addons hide from
   the chat log. The other player sees the offer at the top of their window and picks **Import** (or
