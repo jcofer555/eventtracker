@@ -1,23 +1,48 @@
 # EventTracker (Ashita v4 addon for HorizonXI)
 
+Runs group events from one window: who is coming, which party they are in, their points, who got which drop,
+and who still needs a key item. Current version: 1.20.
+
+- **Players and parties**: build a list, split it into 1 to 3 parties, and invite one, some, all or a random pick.
+- **Points**: give or take points, share them in chat, and keep the points of players you remove.
+- **Known events**: 24 HorizonXI events with wiki info, drop lists and key item / pop item checklists.
+- **Dbox Tracker**: counts what each player sent to your delivery box.
+- **Discord**: posts points and delivery box lists, and edits the same post on every update.
+- **Chat and sync**: message templates, auto-translate phrases, and sending an event to another player.
+- **Blacklist**: one list shared by every event.
+
+**About the pictures:** the images on this page are mockups drawn to match the addon's windows, with made-up players.
+They are not in-game captures, so fonts, colors and spacing can look a little different in your game.
+
+![Players tab: an 18-player event split into three parties](docs/screenshots/players_tab.png)
+
 ## Install
-1. Copy the `eventtracker` folder (`eventtracker.lua`, `knownevents.lua`, `at.lua`, `atlist.lua` and `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
+1. Copy the `eventtracker` folder (`eventtracker.lua`, `knownevents.lua`, `at.lua`, `atlist.lua`, `winsnap.lua` and
+   `seacapture.ps1`) into `HorizonXI\Game\addons\` so you have
    `HorizonXI\Game\addons\eventtracker\eventtracker.lua`.
 2. In game: `/addon load eventtracker`
 3. To load it every time, add `/addon load eventtracker` to
    `HorizonXI\Game\scripts\default.txt`.
 
+To update, replace the files and run `/addon reload eventtracker`. Your events are kept.
+
 ## Commands
+`/eventtracker` works in place of `/et`.
+
 | Command | What it does |
 |---|---|
 | `/et` | Toggle the window (it starts hidden when the addon loads) |
 | `/et show` / `/et hide` | Show or hide the window |
+| `/et add <name>` | Add a player to the open event, same as the **Add Player** button |
 | `/et ontop` | Turn **Always on top** on or off |
 | `/et delay <seconds>` | Delay between queued invites (0.5 to 30, default 2) |
 | `/et upload [points\|dbox\|all]` | Post the open event's points list, dbox list, or both to Discord (default points) |
 | `/et at <Tab phrase>` | Teach the addon an auto-translate item or key item so you can type it as `{Name}` (phrases are built in) |
+| `/et help` | Show the command list in chat |
 
 ## Main window
+![Main window: event list and Window options](docs/screenshots/event_list.png)
+
 - **Known event**: pick an event from the HorizonXI wiki list (or **Custom**), or type an event name (for
   example `Waking The Beast`), then press **Add Event** or Enter. A name that matches a known event gets its
   wiki info, drop list and key item / pop item list (see **Known events** below).
@@ -27,7 +52,7 @@
 - **Window** (collapsible, on the main screen):
   - **Always on top** keeps the Event Tracker window in front of other addon windows (XIUI and others) and the
     game menus. Other windows still come forward while you click or drag them, and it pauses while a popup or
-    dropdown of this addon is open. Since 1.18 it also leaves the window alone while the mouse is over it,
+    dropdown of this addon is open. It also leaves the window alone while the mouse is over it,
     while it already has focus and for half a second after any click, so its own buttons always take clicks.
   - **Hide XIUI and other overlays while the window is open** (shown when Always on top is on, on by default):
     XIUI draws on a layer that is always above every window, so the only way to keep it out of the way is to hide
@@ -66,10 +91,14 @@
     leader in your alliance, passes alliance leader to them (`/acmd leader`).
   - **Remove**: removes them from this event list.
 - **Invite Selected (n)** invites the checked players, **Invite All** invites everyone.
-- **Random [- N +] Pick** randomly checks N players who are not in your party/alliance and not invited yet.
+- **Random (of X) [- N +] Pick** randomly checks N players who are not in your party/alliance, not invited yet and
+  not blacklisted. X is how many players it can pick from.
 - Invites are sent one at a time using the delay above. Players already in your party/alliance are skipped.
+  **Cancel Queue (n)** shows while anything is waiting to be sent, and clears it.
 - Green name = in your party/alliance. Gold "(invited)" = invite sent and not answered yet. The mark clears by itself when they join, decline
   (or the invite fails), or after 90 seconds. **Reset Invited** clears all marks.
+
+![Names read from the Search Results, ready to check and add](docs/screenshots/search_capture.png)
 
 ### Party leaders and alliances (2 or 3 parties)
 - Every party works the same way, party 1 included: you are **not** assumed to be anyone's leader. Tick
@@ -85,6 +114,8 @@
 - **Tell Leaders** sends each marked party leader (other than you) a `/tell` listing who they should invite.
 
 ## Points tab
+![Points tab, sorted by points, with removed players at the bottom](docs/screenshots/points_tab.png)
+
 - **Amount [- N +]**: use the buttons, or click the number and type one.
 - **Give to Selected**, **Give to All**, **Take from Selected** (points never drop below 0).
 - Every player row also has its own **- / number / +** box to fix one player's total.
@@ -96,6 +127,9 @@
   after the one before it (or the invite delay, if that is longer), so no channel's message gets dropped.
   The `>>` share on the Dbox Tracker tab works the same way.
   The popup also has an optional **Message** line that is sent first, and it can use auto-translate (see below).
+
+  ![Share popup with a message and several channels](docs/screenshots/share_points.png)
+
 - **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
 - Removing a player (any remove button) keeps their points. They are listed at the bottom under
   **Removed players (points kept)**. **Add Back** puts them back in the event with their points (adding the same
@@ -110,13 +144,21 @@
 Divine Might, Kirin and the four gods, Fafnir, Nidhogg, Adamantoise, Aspidochelone, Behemoth, King Behemoth,
 Tiamat, Jormungand, Vrtra, Simurgh, Serket, King Arthro, the four Sea Jailers and Absolute Virtue. Edit that
 file to add more.
+![Info tab for Waking the Beast](docs/screenshots/info_tab.png)
+
 - **Info** tab: how to get there or spawn it, limits, Horizon changes, rewards and the wiki link
   (**Copy link**), plus a notes box. A custom event can pick **Use info from** to take a known event's lists.
+
+![Drops tab: who got what](docs/screenshots/drops_tab.png)
+
 - **Drops** tab: the event's drop list with drop rates. **Got it** records which player got an item; names
   show next to the item (right-click one to remove it). When the game prints `<player> obtains <item>.` for a
   player in the event and the item is on the list, it is recorded by itself (turn off with the checkbox).
   **Add item** adds your own items. **By player** lists what each player has received. **Share in chat**
   posts who got what.
+
+![Eyes tab: which player has which key item](docs/screenshots/key_items_tab.png)
+
 - **Key items / Pop items** tab (for example **Eyes** for Waking the Beast): a checkbox grid of who has which
   key item or pop item, with totals. **Check Mine** fills in your own from the game. **Share Missing** posts
   who still needs each one. You can add or remove entries.
@@ -125,12 +167,19 @@ file to add more.
 - **Chat**: templated messages for party chat, one click each (**Send**). Pick another channel at the top
   (party chat reaches your whole alliance). `%event%` becomes the event name and auto-translate tags like
   `{Thank you.}` work. Templates can be edited, deleted and added.
+
+![Chat templates](docs/screenshots/chat_templates.png)
+
 - **Sync**: sends the event (players, points, parties, leaders, drops and key items) to another player who
   has EventTracker 1.18 or newer. It goes as several `/tell` lines (2 seconds apart) that both addons hide from
   the chat log. The other player sees the offer at the top of their window and picks **Import** (or
   **Replace Mine** / **Keep Both** when they have an event with the same name) or **Ignore**.
 
+![A synced event waiting to be accepted](docs/screenshots/sync_offer.png)
+
 ## Dbox Tracker tab
+![Dbox Tracker tab](docs/screenshots/dbox_tracker.png)
+
 Counts items you take out of your delivery box, by who sent them (same packet reading as dboxtracker:
 it only reads what the server sends, never sends anything).
 - Only pickups from players who are in an event are recorded (once for your character, shared by all events).
@@ -144,6 +193,8 @@ it only reads what the server sends, never sends anything).
 - **Manual entry** adds or subtracts counts by hand (the player must be in the open event).
 
 ## Blacklist tab
+![Blacklist tab](docs/screenshots/blacklist_tab.png)
+
 One blacklist shared by every event (saved per character).
 - Type a **Name** and optional **Reason** and press **Blacklist**, or use **Add Target**, or
   **Blacklist Selected Players** (the ones checked on the Players tab).
@@ -154,6 +205,8 @@ One blacklist shared by every event (saved per character).
 - The list can be filtered, reasons can be edited in place, and **Un-blacklist** (click, then "Sure?") removes someone.
 
 ## Discord upload
+![The Discord popup in an event, and the posts it makes](docs/screenshots/discord_post.png)
+
 1. In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.
    This works for a regular text channel and for a forum channel.
 2. In the addon's main screen open **Discord**, paste the URL and press **Save URL**.
@@ -166,6 +219,8 @@ One blacklist shared by every event (saved per character).
    Messages are Discord embeds: a gold **Points** card (players ranked, medals for the top three, player
    count and total; parties are not shown) and a blue **Delivery Box** card (one box per event player
    with their items; senders not in the event are left out). The footer shows the event name and the time of the last update.
+
+![Discord settings on the main window](docs/screenshots/discord_settings.png)
 
 How the title works:
 - If a post with that title already exists, the points message (or dbox message) in it is **edited in place**,
