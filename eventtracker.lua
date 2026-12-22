@@ -29,16 +29,20 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'jcofer555';
-addon.version = '1.18';
+addon.version = '1.19';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
 require('common');
 local chat     = require('chat');
 local imgui    = require('imgui');
-require('winsnap').install('eventtracker'); -- snap windows to the other addons' windows
 local settings = require('settings');
 local at       = require('at');   -- auto-translate {Phrase} tags (at.lua + atlist.lua)
+-- The window snaps to other windows (and to those of mapnotes, xmacro and infomanager) while dragged.
+local winsnap_ok, winsnap = pcall(require, 'winsnap');
+if (not winsnap_ok or type(winsnap) ~= 'table') then
+    winsnap = { Snap = function (_, x, y) return x, y; end, Publish = function () end, Before = function () end, After = function () end };
+end
 -- Known events with info, drops and key items from the HorizonXI wiki (knownevents.lua).
 local known_ok, KNOWN = pcall(require, 'knownevents');
 if (not known_ok or type(KNOWN) ~= 'table') then KNOWN = { }; end
@@ -4336,7 +4340,9 @@ ashita.events.register('d3d_present', 'eventtracker_present', function ()
     imgui.SetNextWindowSize({ 580, 520 }, ImGuiCond_FirstUseEver);
     imgui.SetNextWindowSizeConstraints({ 480, 260 }, { 1600, 1600 });
     keep_on_top();
+    winsnap.Before('eventtracker:main');
     if (imgui.Begin('Event Tracker', ui.is_open, ImGuiWindowFlags_NoCollapse)) then
+        winsnap.After('eventtracker:main');
         -- Used by keep_on_top next frame (root window and its children, such as the tables).
         ui.win_focused = imgui.IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows or 3);
         ui.win_hovered = imgui.IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows or 3);
