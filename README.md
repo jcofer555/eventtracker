@@ -1,7 +1,7 @@
 # EventTracker (Ashita v4 addon for HorizonXI)
 
 Runs group events from one window: who is coming, which party they are in, their points, who got which drop,
-and who still needs a key item. Current version: 1.20.
+and who still needs a key item. Current version: 1.21.
 
 - **Players and parties**: build a list, split it into 1 to 3 parties, and invite one, some, all or a random pick.
 - **Points**: give or take points, share them in chat, and keep the points of players you remove.
@@ -96,7 +96,8 @@ To update, replace the files and run `/addon reload eventtracker`. Your events a
 - Invites are sent one at a time using the delay above. Players already in your party/alliance are skipped.
   **Cancel Queue (n)** shows while anything is waiting to be sent, and clears it.
 - Green name = in your party/alliance. Gold "(invited)" = invite sent and not answered yet. The mark clears by itself when they join, decline
-  (or the invite fails), or after 90 seconds. **Reset Invited** clears all marks.
+  (or the invite fails), when you cancel the queue before it was sent, or after 90 seconds.
+  **Reset Invited** clears all marks.
 
 ![Names read from the Search Results, ready to check and add](docs/screenshots/search_capture.png)
 
@@ -133,7 +134,7 @@ To update, replace the files and run `/addon reload eventtracker`. Your events a
 - **Remove Selected (n)** / **Remove All** remove players from the event (click, then "Sure?").
 - Removing a player (any remove button) keeps their points. They are listed at the bottom under
   **Removed players (points kept)**. **Add Back** puts them back in the event with their points (adding the same
-  name again does this too). **Forget** deletes them and their points.
+  name again does this too, also with Add Party or a capture). **Forget** deletes them and their points.
 - **Select Party/Alliance** checks exactly the players on the list who are in your party or alliance right
   now, so you can give them points in one click.
 - Each name has a **Msg** button to send them a `/tell`.
@@ -166,14 +167,15 @@ file to add more.
 ## Chat and sync (buttons at the top of an event)
 - **Chat**: templated messages for party chat, one click each (**Send**). Pick another channel at the top
   (party chat reaches your whole alliance). `%event%` becomes the event name and auto-translate tags like
-  `{Thank you.}` work. Templates can be edited, deleted and added.
+  `{Thank you.}` work. Templates can be edited, deleted and added (deleted ones stay deleted).
 
 ![Chat templates](docs/screenshots/chat_templates.png)
 
 - **Sync**: sends the event (players, points, parties, leaders, drops and key items) to another player who
   has EventTracker 1.18 or newer. It goes as several `/tell` lines (2 seconds apart) that both addons hide from
   the chat log. The other player sees the offer at the top of their window and picks **Import** (or
-  **Replace Mine** / **Keep Both** when they have an event with the same name) or **Ignore**.
+  **Replace Mine** / **Keep Both** when they have an event with the same name) or **Ignore**. Replacing keeps their
+  own notes, tracked dbox items and Discord settings for that event.
 
 ![A synced event waiting to be accepted](docs/screenshots/sync_offer.png)
 

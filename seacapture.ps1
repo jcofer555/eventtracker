@@ -6,13 +6,14 @@
     read game memory or touch game network traffic.
 
     The addon starts it like this (hidden window):
-        powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File seacapture.ps1 -ProcessId <pid> -OutDir <dir>
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File seacapture.ps1 -ProcessId <pid> -OutDir <dir> -Hint <text>
 
     Files written to OutDir:
         captured.txt  - written right after the screenshot (the addon shows its window again)
         names.txt     - one candidate name per line (written last, means "done")
         error.txt     - one line describing the failure, if something went wrong
         lines.txt     - every OCR line, for troubleshooting
+        words.txt     - every OCR word with its position, for troubleshooting
 #>
 param(
     [Parameter(Mandatory = $true)][int]    $ProcessId,
@@ -33,7 +34,7 @@ try {
     if (-not (Test-Path -LiteralPath $OutDir)) {
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     }
-    foreach ($f in 'captured.txt', 'names.txt', 'error.txt', 'lines.txt') {
+    foreach ($f in 'captured.txt', 'names.txt', 'error.txt', 'lines.txt', 'words.txt') {
         $p = Join-Path $OutDir $f
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
     }
@@ -183,7 +184,7 @@ public static class EtWin {
     # Windows OCR often splits those columns into separate lines, so rows are matched by
     # position instead: find each [job/subjob] word, then take the first real word to its
     # right at the same height. Everything else on screen (chat, addons, menus) is ignored.
-        $races = @('hum','elv','tar','mit','gal','hume','elvaan','tarutaru','mithra','galka')
+    $races = @('hum','elv','tar','mit','gal','hume','elvaan','tarutaru','mithra','galka')
 
     # The job column looks like "[BST40/THF20]Elv": letters and a level on both sides of a "/".
     # OCR can garble letters (C0R for COR), so only the shape is checked, not the job names.

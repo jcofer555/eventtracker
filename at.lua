@@ -1,5 +1,5 @@
 --[[
-* eventtracker - auto-translate phrases (shared with the xmacro addon).
+* eventtracker - auto-translate phrases (based on the xmacro addon's).
 *
 * The game stores an auto-translate phrase as 6 bytes: 0xFD, 4 bytes of code,
 * 0xFD. Text boxes can't show or keep those bytes, so phrases are typed as
@@ -104,19 +104,6 @@ function at.learn_all(s)
     return found;
 end
 
--- Game text -> editor text: each code becomes {Name}.
-function at.to_tags(s)
-    if (type(s) ~= 'string' or not s:find('\253', 1, true)) then return s; end
-    local out, last = {}, 1;
-    each_code(s, function (i, code)
-        out[#out + 1] = s:sub(last, i - 1);
-        out[#out + 1] = '{' .. at.learn(code) .. '}';
-        last = i + 6;
-    end);
-    out[#out + 1] = s:sub(last);
-    return table.concat(out);
-end
-
 -- Editor text -> game text: each known {Name} becomes its code.
 -- Unknown tags are left as typed; their names are added to `unknown`.
 function at.from_tags(s, unknown)
@@ -131,31 +118,6 @@ function at.from_tags(s, unknown)
         if (unknown ~= nil) then unknown[#unknown + 1] = n; end
         return nil;
     end));
-end
-
--- Learns every phrase used in a macro file's books.
-function at.learn_data(data)
-    if (type(data) ~= 'table' or type(data.books) ~= 'table') then return; end
-    for _, book in pairs(data.books) do
-        if (type(book) == 'table') then
-            for _, set in pairs(book) do
-                if (type(set) == 'table') then
-                    for _, row in pairs(set) do
-                        if (type(row) == 'table') then
-                            for _, m in pairs(row) do
-                                if (type(m) == 'string') then
-                                    at.learn_all(m);
-                                elseif (type(m) == 'table') then
-                                    at.learn_all(m.name);
-                                    for _, l in ipairs(m.lines or m) do at.learn_all(l); end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
 end
 
 function at.count()

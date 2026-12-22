@@ -20,7 +20,9 @@
 * Commands:
 *   /et                 Toggle the window.
 *   /et show | hide     Show or hide the window.
+*   /et ontop           Turn Always on top on or off.
 *   /et delay <sec>     Set the delay between queued invites (default 2).
+*   /et add <name>      Add a player to the open event.
 *   /et upload [points|dbox|all]  Post the open event to Discord (default: points).
 *   /et at <Tab phrase> Teach the addon an auto-translate item or key item, so it can be
 *                       typed as {Name} in chat messages (all phrases are built in).
@@ -29,7 +31,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'jcofer555';
-addon.version = '1.20';
+addon.version = '1.21';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -41,7 +43,7 @@ local at       = require('at');   -- auto-translate {Phrase} tags (at.lua + atli
 -- The window snaps to other windows (and to those of mapnotes, xmacro and infomanager) while dragged.
 local winsnap_ok, winsnap = pcall(require, 'winsnap');
 if (not winsnap_ok or type(winsnap) ~= 'table') then
-    winsnap = { Snap = function (_, x, y) return x, y; end, Publish = function () end, Before = function () end, After = function () end };
+    winsnap = { Before = function () end, After = function () end };
 end
 -- Known events with info, drops and key items from the HorizonXI wiki (knownevents.lua).
 local known_ok, KNOWN = pcall(require, 'knownevents');
@@ -50,6 +52,23 @@ if (not known_ok or type(KNOWN) ~= 'table') then KNOWN = { }; end
 ----------------------------------------------------------------------------------------------------
 -- Saved data
 ----------------------------------------------------------------------------------------------------
+-- Starting party chat templates (Chat button in an event). %event% becomes the event name.
+-- Kept out of default_settings: the settings library fills in missing list entries from the
+-- defaults on every load, which brought deleted templates back.
+local DEFAULT_TEMPLATES = {
+    'Gathering for %event% now. Please head to the meeting spot.',
+    'Invites for %event% are going out now. Please accept.',
+    'Starting in 5 minutes. Please be in position.',
+    'Buffs up! Pulling in 30 seconds.',
+    'Entering the battlefield now. Please follow.',
+    'Please lot only on what you need and pass the rest.',
+    'Please send your drops to the delivery box (dbox).',
+    'Points have been updated. Thanks everyone!',
+    'Need one more! Send a tell if you want to join.',
+    'Thanks for coming everyone! Good job!',
+    'Please leave the party when you are done.',
+};
+
 local default_settings = T{
     invite_delay = 2.0,
     webhook      = '',
@@ -68,20 +87,6 @@ local default_settings = T{
     esc_close     = true,
     -- Drops: "Name obtains a <item>." lines are recorded on the Drops tab for event players.
     auto_drops    = true,
-    -- Party chat templates (Chat button in an event). %event% becomes the event name.
-    templates     = T{
-        'Gathering for %event% now. Please head to the meeting spot.',
-        'Invites for %event% are going out now. Please accept.',
-        'Starting in 5 minutes. Please be in position.',
-        'Buffs up! Pulling in 30 seconds.',
-        'Entering the battlefield now. Please follow.',
-        'Please lot only on what you need and pass the rest.',
-        'Please send your drops to the delivery box (dbox).',
-        'Points have been updated. Thanks everyone!',
-        'Need one more! Send a tell if you want to join.',
-        'Thanks for coming everyone! Good job!',
-        'Please leave the party when you are done.',
-    },
     -- Party chat channel for templates: index into the chat channel list.
     chat_mode     = 3,
     -- events = { { name = 'Waking The Beast', parties = 1,
@@ -89,6 +94,15 @@ local default_settings = T{
 };
 
 local data = settings.load(default_settings);
+
+-- Gives a character without a template list the starting one. An emptied list stays empty.
+local function fill_templates()
+    if (type(data.templates) ~= 'table') then
+        data.templates = T{ };
+        for i, t in ipairs(DEFAULT_TEMPLATES) do data.templates[i] = t; end
+    end
+end
+fill_templates();
 
 ----------------------------------------------------------------------------------------------------
 -- Runtime state (not saved)
@@ -306,6 +320,21 @@ local function first_open_party(ev)
     return ev.parties;
 end
 
+-- Puts a player on the list (name already checked). A player who was removed earlier gets their
+-- kept points back. Returns the points and whether they were restored.
+local function insert_player(ev, name)
+    local points, restored = 0, false;
+    for i, r in ipairs(ev.removed or { }) do
+        if (r.name:lower() == name:lower()) then
+            points, restored = tonumber(r.points) or 0, true;
+            table.remove(ev.removed, i);
+            break;
+        end
+    end
+    table.insert(ev.players, { name = name, points = points, party = first_open_party(ev), leader = false, have = { } });
+    return points, restored;
+end
+
 local function add_player(ev, raw)
     local name = normalize_name(raw);
     if (name == nil) then
@@ -322,16 +351,7 @@ local function add_player(ev, raw)
             (bl.reason or '') ~= '' and (' (' .. bl.reason .. ')') or ''));
         return false;
     end
-    -- A player who was removed earlier gets their kept points back.
-    local points, restored = 0, false;
-    for i, r in ipairs(ev.removed or { }) do
-        if (r.name:lower() == name:lower()) then
-            points, restored = tonumber(r.points) or 0, true;
-            table.remove(ev.removed, i);
-            break;
-        end
-    end
-    table.insert(ev.players, { name = name, points = points, party = first_open_party(ev), leader = false, have = { } });
+    local points, restored = insert_player(ev, name);
     save();
     set_status(restored and ('Added %s back with %d point(s).'):fmt(name, points) or ('Added %s.'):fmt(name));
     return true;
@@ -468,16 +488,12 @@ local function invite_info(ev, p)
     return nil, 'no lead';
 end
 
-local function invite_command(ev, p)
-    return (invite_info(ev, p));
-end
-
 local function queue_invites(ev, players)
     local in_alliance = alliance_names();
     local st = get_state(ev);
     local added, own, skipped, blocked = 0, 0, 0, 0;
     for _, p in ipairs(players) do
-        local cmd = invite_command(ev, p);
+        local cmd = invite_info(ev, p);
         local dup = false;
         for _, q in ipairs(invite.queue) do
             if (q.name == p.name) then dup = true; break; end
@@ -783,7 +799,7 @@ local function draw_capture(ev)
         for _, e in ipairs(capture.entries) do
             local name = normalize_name(e.name[1]);
             if (e.check[1] and name ~= nil and find_player(ev, name) == nil and blacklisted(name) == nil) then
-                table.insert(ev.players, { name = name, points = 0, party = first_open_party(ev), leader = false });
+                insert_player(ev, name);
                 added = added + 1;
             elseif (not e.check[1]) then
                 keep[#keep + 1] = e;
@@ -1460,7 +1476,7 @@ local function draw_event_list()
     imgui.Text('Known event:');
     imgui.SameLine();
     imgui.PushItemWidth(200);
-    local picked = draw_known_combo('##known_pick', known_event(ui.new_event[1]) and known_event(ui.new_event[1]).name or nil, true);
+    local picked = draw_known_combo('##known_pick', known_event(ui.new_event[1]) and known_event(ui.new_event[1]).name or nil);
     imgui.PopItemWidth();
     if (picked == false) then
         ui.new_event[1] = '';
@@ -1588,7 +1604,7 @@ local function draw_add_players(ev, st)
             if (party:GetMemberIsActive(i) ~= 0) then
                 local n = normalize_name(party:GetMemberName(i));
                 if (n ~= nil and find_player(ev, n) == nil and blacklisted(n) == nil) then
-                    table.insert(ev.players, { name = n, points = 0, party = first_open_party(ev), leader = false });
+                    insert_player(ev, n);
                     c = c + 1;
                 end
             end
@@ -1791,7 +1807,7 @@ local function share_lines(ev, st)
     title = fit_chat(title, 40);   -- leave room for names on every line
     local head = title .. ' points: ';
     local cur = head;
-    for i, p in ipairs(list) do
+    for _, p in ipairs(list) do
         local part = ('%s %d'):fmt(p.name, p.points);
         if (cur ~= head and chat_len(cur) + #part + 2 > MAX_CHAT_LINE - 8) then   -- 8 = room for " (1/3)"
             lines[#lines + 1] = cur;
@@ -2223,8 +2239,10 @@ local function draw_players_tab(ev, st)
     if (#invite.queue > 0) then
         imgui.SameLine();
         if (imgui.Button(('Cancel Queue (%d)'):fmt(#invite.queue))) then
+            -- Invites that were never sent lose their "(invited)" mark.
+            for _, q in ipairs(invite.queue) do clear_invited(q.name); end
             invite.queue = { };
-            set_status('Invite queue cleared.');
+            set_status('Queue cleared.');
         end
     end
     if (confirm_button(('Remove Selected (%d)'):fmt(count_selected(ev, st.sel_inv)), 'rmsel_inv')) then
@@ -2396,6 +2414,7 @@ local function draw_players_tab(ev, st)
             keep_removed(ev, p);
             st.sel_inv[p.name] = nil;
             st.sel_pts[p.name] = nil;
+            st.invited[p.name] = nil;
             save();
             set_status(('Removed %s.'):fmt(p.name));
         end
@@ -2789,7 +2808,8 @@ local function dbox_lists(ev)
 end
 
 local function draw_dbox_sender(s, grey)
-    local label = ('%s  (%d)##dbx_%s'):fmt(s.name, s.total, s.name);
+    -- ### keeps the header open or closed when the count in it changes.
+    local label = ('%s  (%d)###dbx_%s'):fmt(s.name, s.total, s.name);
     if (not imgui.CollapsingHeader(label, ImGuiTreeNodeFlags_DefaultOpen)) then
         return;
     end
@@ -3048,7 +3068,7 @@ local function draw_blacklist_tab(ev, st)
         imgui.TableSetupColumn('##act', ImGuiTableColumnFlags_WidthFixed, 110);
         imgui.TableHeadersRow();
         local unlist = nil;
-        for i, b in ipairs(list) do
+        for _, b in ipairs(list) do
             imgui.PushID('bl_' .. b.name);
             imgui.TableNextRow();
             imgui.TableNextColumn();
@@ -3087,7 +3107,6 @@ local E_GOLD2  = '\240\159\165\136';   -- 2nd place medal
 local E_GOLD3  = '\240\159\165\137';   -- 3rd place medal
 local E_TROPHY = '\240\159\143\134';
 local E_BOX    = '\240\159\147\166';
-local E_STAR   = '\226\152\133';
 local E_TIMES  = '\195\151';
 local E_DOT    = '\194\183';
 local EMBED_GOLD = 0xF1C40F;
@@ -3290,12 +3309,9 @@ local function draw_discord_popup(ev)
 end
 
 ----------------------------------------------------------------------------------------------------
--- Event view
-----------------------------------------------------------------------------------------------------
-----------------------------------------------------------------------------------------------------
 -- Known events (knownevents.lua): Info, Drops and Key Items tabs
 ----------------------------------------------------------------------------------------------------
-local info_ui = { attach = nil, new_drop = { '' }, new_rate = { '' }, new_ki = { '' }, notes = { }, award = { } };
+local info_ui = { attach = nil, attach_ev = nil, new_drop = { '' }, new_rate = { '' }, new_ki = { '' }, notes = { } };
 
 -- Your own key items and items, used by "Check Mine" on the Key Items tab.
 info_ui.ki_ids = nil;   -- [lower key item name] = id
@@ -3374,13 +3390,13 @@ function info_ui.drops_of(ev, item)
     return names;
 end
 
-
-draw_known_combo = function (id, current, include_custom)
+-- Known event dropdown. Returns the picked event, false for Custom, or nil when nothing was picked.
+draw_known_combo = function (id, current)
     local label = current or 'Custom';
     local picked = nil;
     if (imgui.BeginCombo(id, label)) then
         ui.popup_seen = true;
-        if (include_custom and imgui.Selectable('Custom', current == nil)) then picked = false; end
+        if (imgui.Selectable('Custom', current == nil)) then picked = false; end
         for i, k in ipairs(KNOWN) do
             imgui.PushID('kn' .. i);
             if (imgui.Selectable(k.name, k.name == current)) then picked = k; end
@@ -3428,15 +3444,16 @@ local function draw_info_tab(ev)
     imgui.Text('Use info from:');
     imgui.SameLine();
     imgui.PushItemWidth(220);
-    local picked = draw_known_combo('##attach_known', ev.known, true);
+    local picked = draw_known_combo('##attach_known', ev.known);
     imgui.PopItemWidth();
     if (picked == false) then
         ev.known = nil;
         save();
     elseif (picked ~= nil) then
-        info_ui.attach = picked;
+        info_ui.attach, info_ui.attach_ev = picked, ev;
     end
-    if (info_ui.attach ~= nil) then
+    -- Only for the event it was picked in.
+    if (info_ui.attach ~= nil and info_ui.attach_ev == ev) then
         imgui.SameLine();
         if (confirm_button(('Use %s'):fmt(info_ui.attach.name), 'attach_known')) then
             apply_known(ev, info_ui.attach);
@@ -3589,7 +3606,7 @@ local function draw_drops_tab(ev)
     local names = { };
     for n in pairs(by) do names[#names + 1] = n; end
     table.sort(names);
-    if (#names > 0 and imgui.CollapsingHeader(('By player (%d)##drops_by'):fmt(#names))) then
+    if (#names > 0 and imgui.CollapsingHeader(('By player (%d)###drops_by'):fmt(#names))) then
         for _, n in ipairs(names) do
             imgui.TextColored(COLOR_GOLD, n .. ':');
             imgui.SameLine();
@@ -3732,6 +3749,16 @@ local function draw_kis_tab(ev)
     end
 end
 
+-- The name chat messages use for an item, lower case ("pair of carbuncle's cuffs" for Carbuncle's
+-- Cuffs), or nil when no item has that name.
+function info_ui.log_name(name)
+    local ok, res = pcall(function ()
+        return AshitaCore:GetResourceManager():GetItemByName(name, 0).LogNameSingular[1];
+    end);
+    if (ok and type(res) == 'string' and res ~= '') then return res:lower(); end
+    return nil;
+end
+
 -- "Bob obtains a Kirin's Osode." lines: record the drop for event players (Drops tab).
 local function drop_message(text)
     if (data.auto_drops == false) then return; end
@@ -3746,7 +3773,8 @@ local function drop_message(text)
         if (find_player(ev, name) == nil) then return false; end
         for _, d in ipairs(ev.drops) do
             local l = d.name:lower();
-            if (rest == l or rest == l .. 's' or rest:find(l, 1, true) == 1) then
+            local log = info_ui.log_name(d.name);
+            if (rest:find(l, 1, true) == 1 or (log ~= nil and rest:find(log, 1, true) == 1)) then
                 if (info_ui.record_drop(ev, d.name, (normalize_name(name) or name), true)) then
                     set_status(('Recorded: %s got %s.'):fmt(name, d.name));
                 end
@@ -3914,13 +3942,16 @@ function sync.draw_sync_offers()
         imgui.TextColored(COLOR_GOLD, ('%s sent "%s" (%d players, %d drops recorded).'):fmt(o.from, o.ev.name, #o.ev.players, #o.ev.got));
         if (mine ~= nil) then
             if (confirm_button('Replace Mine', 'sync_rep' .. i)) then
+                -- Notes, tracked dbox items and Discord settings are not part of a sync: keep yours.
+                local old = data.events[mine];
+                o.ev.notes, o.ev.tracked, o.ev.discord = old.notes, old.tracked, old.discord;
                 data.events[mine] = o.ev;
                 fix_event(o.ev);
                 save();
                 set_status(('Replaced "%s" with %s\'s copy.'):fmt(o.ev.name, o.from));
                 done = i;
             end
-            if (imgui.IsItemHovered()) then imgui.SetTooltip('Your event with this name is replaced by theirs.'); end
+            if (imgui.IsItemHovered()) then imgui.SetTooltip('Your event with this name is replaced by theirs.\nYour notes, tracked dbox items and Discord settings are kept.'); end
             imgui.SameLine();
             if (imgui.Button('Keep Both')) then
                 o.ev.name = ('%s (%s)'):fmt(o.ev.name, o.from):sub(1, MAX_EVENT_LEN);
@@ -3981,6 +4012,9 @@ function sync.draw_sync_popup(ev)
     imgui.EndPopup();
 end
 
+----------------------------------------------------------------------------------------------------
+-- Event view
+----------------------------------------------------------------------------------------------------
 local function draw_event_view()
     local ev = data.events[ui.current];
     if (ev == nil) then
@@ -4090,7 +4124,6 @@ local function chat_packet(e)
         if (sync.sync_receive(from, text)) then
             e.blocked = true;   -- sync data is not shown in the chat log
         end
-        return;
     end
 end
 
@@ -4134,6 +4167,7 @@ end);
 settings.register('settings', 'eventtracker_settings_update', function (s)
     if (s ~= nil) then
         data = s;
+        fill_templates();
         ui.current = nil;
         ui.webhook[1] = data.webhook or '';
         ui.bot_token[1] = (data.discord or { }).bot_token or '';
@@ -4187,10 +4221,10 @@ local function set_overlays_hidden(hide)
     local fm = AshitaCore:GetFontManager();
     local pm = AshitaCore:GetPrimitiveManager();
     local ok = pcall(function ()
-        if (fm.SetVisible ~= nil) then fm:SetVisible(not hide); else fm:SetHideObjects(hide); end
+        fm:SetVisible(not hide);
     end);
     pcall(function ()
-        if (pm.SetVisible ~= nil) then pm:SetVisible(not hide); else pm:SetHideObjects(hide); end
+        pm:SetVisible(not hide);
     end);
     if (ok) then
         overlays_hidden = hide;
@@ -4346,7 +4380,7 @@ ashita.events.register('command', 'eventtracker_command', function (e)
     elseif (sub == 'upload') then
         local ev = ui.current and data.events[ui.current];
         if (ev == nil) then
-            msg('Open an event first, then run /et upload [points|dbox].');
+            msg('Open an event first, then run /et upload [points|dbox|all].');
             return;
         end
         fix_event(ev);
@@ -4360,7 +4394,7 @@ ashita.events.register('command', 'eventtracker_command', function (e)
         end
         msg(ui.status);
     else
-        msg('/et - toggle window | /et show | /et hide | /et ontop | /et delay <seconds> | /et upload [points|dbox|all] | /et at <Tab phrase>');
+        msg('/et - toggle window | /et show | /et hide | /et ontop | /et delay <seconds> | /et add <name> | /et upload [points|dbox|all] | /et at <Tab phrase>');
     end
 end);
 
