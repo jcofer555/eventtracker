@@ -31,7 +31,7 @@
 
 addon.name    = 'eventtracker';
 addon.author  = 'jcofer555';
-addon.version = '1.21';
+addon.version = '1.22';
 addon.desc    = 'Track event groups, invite players, hand out points and post them to Discord.';
 addon.link    = '';
 
@@ -801,8 +801,8 @@ local function draw_capture(ev)
             if (e.check[1] and name ~= nil and find_player(ev, name) == nil and blacklisted(name) == nil) then
                 insert_player(ev, name);
                 added = added + 1;
-            elseif (not e.check[1]) then
-                keep[#keep + 1] = e;
+            elseif (not e.check[1] or name == nil) then
+                keep[#keep + 1] = e;   -- not picked, or not a valid name yet (fix it and add again)
             end
         end
         capture.entries = keep;
@@ -1214,6 +1214,15 @@ local function discord_send(ev, kind, messages, switched)
     local old = rec.msgs[kind] or { };
     local ids, edited, created = { }, 0, 0;
     local retried = false;
+    -- When an upload stops part way, remembers what was already posted, so the next one edits
+    -- those messages instead of posting them again.
+    local function keep_partial()
+        if (created == 0) then return; end
+        for j = #ids + 1, #old do ids[j] = old[j]; end
+        rec.msgs[kind] = ids;
+        cfg.posts[key] = rec;
+        save();
+    end
     local i = 1;
     while (i <= #messages) do
         -- Each message is one embed; content is cleared so older plain text messages turn into embeds.
@@ -1231,13 +1240,20 @@ local function discord_send(ev, kind, messages, switched)
                 edited = edited + 1;
                 done = true;
             else
-                local _, dcode = discord_error(code, reply);
+                local text, dcode = discord_error(code, reply);
                 if (dcode == 10003 and not retried) then
                     retried = true;
                     -- The post is gone: start over with a new post.
                     rec.thread, rec.channel, rec.msgs, old, ids = '', '', { }, { }, { };
                     restart = true;
                     break;
+                end
+                -- No connection, rate limit or a Discord outage: the message is still there, so stop
+                -- instead of posting a second copy.
+                if (code == 0 or code == 429 or code >= 500) then
+                    keep_partial();
+                    set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, text));
+                    return false;
                 end
                 -- Message deleted (or cannot be edited): post a new one below.
             end
@@ -1281,11 +1297,13 @@ local function discord_send(ev, kind, messages, switched)
                 elseif (to_forum) then
                     text = 'this webhook is for a forum channel. Pick "Forum channel" in the Discord settings.';
                 end
+                keep_partial();
                 set_status(('Discord upload failed on part %d/%d: %s'):fmt(i, #messages, text));
                 return false;
             end
             local m = json_decode(reply) or { };
             if (m.id == nil) then
+                keep_partial();
                 set_status('Discord did not return the message id.');
                 return false;
             end
@@ -2238,7 +2256,8 @@ local function draw_players_tab(ev, st)
     end
     if (#invite.queue > 0) then
         imgui.SameLine();
-        if (imgui.Button(('Cancel Queue (%d)'):fmt(#invite.queue))) then
+        -- ### keeps the button the same one while the count in it goes down.
+        if (imgui.Button(('Cancel Queue (%d)###cancel_queue'):fmt(#invite.queue))) then
             -- Invites that were never sent lose their "(invited)" mark.
             for _, q in ipairs(invite.queue) do clear_invited(q.name); end
             invite.queue = { };
@@ -2429,7 +2448,7 @@ local function change_points(ev, st, only_selected, sign)
     local c = 0;
     for _, p in ipairs(ev.players) do
         if (not only_selected or sel_box(st.sel_pts, p.name)[1]) then
-            p.points = math.max(0, (tonumber(p.points) or 0) + amount);
+            p.points = math.min(MAX_AMOUNT, math.max(0, (tonumber(p.points) or 0) + amount));
             c = c + 1;
         end
     end
@@ -3202,25 +3221,35 @@ local function build_dbox_messages(ev)
     local total = 0;
     for _, s in ipairs(inside) do total = total + s.total; end
 
-    -- One field per sender (3 per row), at most 24 fields in an embed.
+    -- One field per sender (3 per row). Discord allows 1024 characters in a field, so a long item
+    -- list continues in another field.
     local fields = { };
     local function add(s)
-        local lines = { };
+        local name, value = ('%s (%d)'):fmt(s.name, s.total), '';
         for _, it in ipairs(s.items) do
-            lines[#lines + 1] = ('%s %s %d'):fmt(md_safe(it.name), E_TIMES, it.count);
+            local line = ('%s %s %d'):fmt(md_safe(it.name), E_TIMES, it.count);
+            if (value ~= '' and #value + #line + 1 > 1000) then
+                fields[#fields + 1] = { name = name, value = value, inline = true };
+                name, value = ('%s (more)'):fmt(s.name), '';
+            end
+            value = value .. (value == '' and '' or '\n') .. line;
         end
-        fields[#fields + 1] = { name = ('%s (%d)'):fmt(s.name, s.total), value = table.concat(lines, '\n'), inline = true };
+        fields[#fields + 1] = { name = name, value = value, inline = true };
     end
     for _, s in ipairs(inside) do add(s); end
 
     local summary = ('**%d** item%s from **%d** player%s'):fmt(total, total == 1 and '' or 's', #inside, #inside == 1 and '' or 's');
     if (#fields == 0) then summary = '*Nothing received yet.*'; end
 
-    local groups = { };
-    for i = 1, math.max(1, math.ceil(#fields / 24)) do
-        local g = { };
-        for j = (i - 1) * 24 + 1, math.min(#fields, i * 24) do g[#g + 1] = fields[j]; end
-        groups[i] = g;
+    -- At most 24 fields in an embed, and well under Discord's limit of 6000 characters in total.
+    local groups, size = { { } }, 0;
+    for _, f in ipairs(fields) do
+        local n = #f.name + #f.value;
+        if (#groups[#groups] >= 24 or (size > 0 and size + n > 5000)) then
+            groups[#groups + 1], size = { }, 0;
+        end
+        table.insert(groups[#groups], f);
+        size = size + n;
     end
     local messages = { };
     for i, g in ipairs(groups) do
@@ -3771,17 +3800,18 @@ local function drop_message(text)
     local function try(ev)
         fix_event(ev);
         if (find_player(ev, name) == nil) then return false; end
+        -- The longest matching name wins, so "Vile Elixir +1" is not taken for "Vile Elixir".
+        local best, best_len = nil, 0;
         for _, d in ipairs(ev.drops) do
-            local l = d.name:lower();
-            local log = info_ui.log_name(d.name);
-            if (rest:find(l, 1, true) == 1 or (log ~= nil and rest:find(log, 1, true) == 1)) then
-                if (info_ui.record_drop(ev, d.name, (normalize_name(name) or name), true)) then
-                    set_status(('Recorded: %s got %s.'):fmt(name, d.name));
-                end
-                return true;
+            for _, l in ipairs({ d.name:lower(), info_ui.log_name(d.name) }) do
+                if (#l > best_len and rest:find(l, 1, true) == 1) then best, best_len = d, #l; end
             end
         end
-        return false;
+        if (best == nil) then return false; end
+        if (info_ui.record_drop(ev, best.name, (normalize_name(name) or name), true)) then
+            set_status(('Recorded: %s got %s.'):fmt(name, best.name));
+        end
+        return true;
     end
     -- The open event first, otherwise the first event that has both the player and the item.
     local cur = ui.current and data.events[ui.current];

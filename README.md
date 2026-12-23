@@ -1,7 +1,7 @@
 # EventTracker (Ashita v4 addon for HorizonXI)
 
 Runs group events from one window: who is coming, which party they are in, their points, who got which drop,
-and who still needs a key item. Current version: 1.21.
+and who still needs a key item. Current version: 1.22.
 
 - **Players and parties**: build a list, split it into 1 to 3 parties, and invite one, some, all or a random pick.
 - **Points**: give or take points, share them in chat, and keep the points of players you remove.
@@ -71,6 +71,7 @@ To update, replace the files and run `/addon reload eventtracker`. Your events a
   screen, then press this button. The addon hides itself for a moment, `seacapture.ps1` screenshots the game
   window and reads it with the OCR built into Windows 10/11, and the names show up as a checklist.
   Players already in the event start unchecked. Fix any misread name in its box, then press **Add Checked**.
+  Checked names that aren't valid (3 to 15 letters) stay in the list so you can fix them.
   Each capture replaces the checklist with what is in the Search Results now. Rows are found by their
   `[JOB/SUB]` column, so chat and other windows are ignored. Typing part of the name first (for example `matt`)
   lets the addon fix look-alike letters the OCR gets wrong (Nattssj -> Mattssj).
@@ -233,6 +234,7 @@ How the title works:
   with that title, so posts made from another character or another PC are found too. Without a bot token a post
   the addon does not remember gets a new post instead.
 - If the post or a message was deleted on Discord, a new one is made.
+- If Discord can't be reached or is busy, the upload stops with a message. Post again to finish it.
 - The checkbox in the **Discord** column of the main screen decides whether that event can be posted at all.
 - If the forum requires a tag, put the tag's ID in **Forum tag ID** (Developer Mode, right click the tag > Copy ID).
 
